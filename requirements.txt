@@ -1,0 +1,33 @@
+# ==================== Core API Framework ====================
+fastapi==0.115.12
+uvicorn[standard]==0.34.0
+pydantic==2.10.6
+python-dotenv==1.0.1
+
+# ==================== HTTP Client & WebSocket ====================
+httpx==0.28.1
+websockets==14.1
+websocket-client==1.8.0
+
+# ==================== Data Processing ====================
+pandas==2.2.3
+numpy==2.3.1
+
+# ==================== Web Scraping & Parsing ====================
+beautifulsoup4==4.13.4
+soupsieve==2.7
+
+# ==================== HTTP & Network ====================
+requests==2.32.4
+urllib3==2.5.0
+certifi==2025.6.15
+charset-normalizer==3.4.2
+idna==3.10
+
+# ==================== Utilities ====================
+pyfiglet==1.0.3
+typing_extensions==4.14.1
+
+# ==================== PyQuotex Library ====================
+# Install from GitHub source
+git+https://github.com/cleitonleonel/pyquotex.git
