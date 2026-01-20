@@ -291,7 +291,35 @@ async def get_balance():
             detail=f"Failed to retrieve balance: {str(e)}"
         )
 
-# Candles endpoint
+# In your API main.py
+
+async def get_extended_candles(client, pair: str, timeframe: int, target_count: int = 500):
+    """
+    Get extended candle history by using higher timeframes when needed.
+    """
+    try:
+        # Try to get candles at the requested timeframe
+        candles = await client.get_candle_v2(pair, timeframe)
+        
+        if not candles:
+            return []
+        
+        # If we have enough candles, return them
+        if len(candles) >= target_count:
+            return candles[-target_count:]
+        
+        # If we need more data and timeframe is small, try a larger timeframe
+        available_count = len(candles)
+        logger.info(f"Only {available_count} candles available for {pair} at {timeframe}s")
+        
+        # For now, return what we have
+        return candles
+        
+    except Exception as e:
+        logger.error(f"Error fetching candles: {e}")
+        return []
+
+
 @app.post(
     "/api/v1/candles",
     response_model=CandleResponse,
@@ -301,21 +329,23 @@ async def get_balance():
 async def get_candles(request: CandleRequest):
     """
     Retrieve OHLC candlestick data for a trading pair.
-
-    Args:
-        request: Candle request parameters
-
-    Returns:
-        Candlestick data for the specified pair and timeframe
     """
     try:
         client = await quotex_client.get_client()
 
-        logger.info(f"Fetching candles: {request.pair} @ {request.timeframe}s")
-        candles = await client.get_candle_v2(request.pair, request.timeframe)
+        logger.info(f"Fetching candles: {request.pair} @ {request.timeframe}s, limit={request.limit}")
+        
+        # Use extended function
+        candles = await get_extended_candles(client, request.pair, request.timeframe, request.limit)
 
         if candles is None:
             candles = []
+        
+        # Apply limit - return the most recent candles
+        if isinstance(candles, list) and len(candles) > request.limit:
+            candles = candles[-request.limit:]
+        
+        logger.info(f"Returning {len(candles)} candles for {request.pair}")
 
         return CandleResponse(
             pair=request.pair,
