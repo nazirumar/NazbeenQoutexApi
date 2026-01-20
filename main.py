@@ -1,6 +1,7 @@
 import os
 import asyncio
 import logging
+import json
 from contextlib import asynccontextmanager
 from typing import Optional, Any, Dict, Union
 from datetime import datetime
@@ -16,6 +17,16 @@ from dotenv import load_dotenv
 
 # Load environment variables
 load_dotenv()
+
+# Load session from environment variable if available (for Render deployment)
+if os.getenv("SESSION_DATA"):
+    try:
+        session_data = json.loads(os.getenv("SESSION_DATA"))
+        with open("session.json", "w") as f:
+            json.dump(session_data, f)
+        logging.info("Session loaded from environment variable")
+    except Exception as e:
+        logging.error(f"Failed to load session from environment: {e}")
 
 # Configure logging
 logging.basicConfig(
@@ -63,11 +74,31 @@ class QuotexClient:
                     password=Config.PASSWORD,
                     lang=Config.LANG
                 )
-                await self._client.connect()
+                
+                # Try to connect with error handling for SystemExit
+                try:
+                    await self._client.connect()
+                except SystemExit as e:
+                    # PyQuotex calls exit() when browser automation fails
+                    error_msg = (
+                        "Browser automation failed. This usually happens in cloud environments. "
+                        "Please use a local instance or configure browser dependencies."
+                    )
+                    logger.error(f"SystemExit caught during connection: {error_msg}")
+                    self._client = None
+                    self._is_connected = False
+                    raise ConnectionError(error_msg)
+                except Exception as conn_error:
+                    logger.error(f"Connection error: {conn_error}")
+                    raise
+                
                 await self._client.change_account("PRACTICE")
                 self._is_connected = True
                 logger.info("Quotex client connected successfully")
                 return self._client
+            except ConnectionError:
+                # Re-raise ConnectionError as-is
+                raise
             except Exception as e:
                 logger.error(f"Failed to connect Quotex client: {e}")
                 self._client = None

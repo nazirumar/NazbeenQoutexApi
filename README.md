@@ -55,6 +55,14 @@ A production-ready FastAPI application for Quotex trading platform integration w
    - Swagger Docs: http://localhost:8000/api/docs
    - ReDoc: http://localhost:8000/api/redoc
 
+## ⚠️ Cloud Deployment Note
+
+**Important**: PyQuotex requires browser automation which doesn't work on most cloud platforms (Render, Railway, Heroku free tier) without significant configuration.
+
+**Recommended**: Run this API locally or on a VPS with full browser support.
+
+For details, see [CLOUD_DEPLOYMENT.md](CLOUD_DEPLOYMENT.md).
+
 ## 🌐 API Endpoints
 
 ### REST API
