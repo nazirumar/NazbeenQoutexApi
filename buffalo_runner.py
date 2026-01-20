@@ -31,7 +31,7 @@ class QuotexAPIClient:
             print(f"❌ Error getting balance: {e}")
             return None
     
-    async def get_candles(self, pair: str, timeframe: int = 60, limit: int = 500) -> Optional[List[Dict]]:
+    async def get_candles(self, pair: str, timeframe: int = 60, limit: int = 150) -> Optional[List[Dict]]:
         """Get candle data for a trading pair"""
         try:
             payload = {
@@ -45,6 +45,7 @@ class QuotexAPIClient:
             )
             response.raise_for_status()
             data = response.json()
+            print(len(data.get("candles", [])))
             return data.get("candles", [])
         except Exception as e:
             print(f"❌ Error getting candles for {pair}: {e}")
@@ -88,8 +89,7 @@ aibot = QuotexAPIClient(API_BASE_URL)
 # ================== CONFIG ==================
 SYMBOLS = [ 'USDINR_otc', "GBPNZD_otc"]
 TIMEFRAME = 60
-MIN_CANDLES_REQUIRED = 150  # ← Adjust to match API capability (199)
-CANDLE_COUNT = 300 
+CANDLE_COUNT = 150
 
 MIN_SCORE_TO_TRADE = 7.5
 SIGNAL_COOLDOWN = 300
@@ -598,7 +598,7 @@ Indicators Passed: {best_global['indicators_passed']}/5 ✓
 
                         success, result = await aibot.execute_trade(
                             symbol,
-                            int(TRADE_AMOUNT),
+                            TRADE_AMOUNT,
                             direction,
                             EXPIRY_SECONDS
                         )
