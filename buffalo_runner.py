@@ -87,7 +87,7 @@ API_BASE_URL = "https://quotex-api-r5ce.onrender.com"  # Change to your API URL
 aibot = QuotexAPIClient(API_BASE_URL)
 
 # ================== CONFIG ==================
-SYMBOLS = [ 'USDINR_otc', "GBPNZD_otc"]
+SYMBOLS = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "NZDUSD", "USDCAD", "EURGBP", "EURJPY", "EURCHF", "EURCAD", "EURNZD", "GBPJPY", "GBPCHF", "GBPCAD", "GBPNZD", "USDINR", "EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "USDCHF_otc", "AUDUSD_otc", "NZDUSD_otc", "USDCAD_otc", "EURGBP_otc", "EURJPY_otc", "EURCHF_otc", "EURCAD_otc", "EURNZD_otc", "GBPJPY_otc", "GBPCHF_otc", "GBPCAD_otc", "GBPNZD_otc", "USDINR_otc"]
 TIMEFRAME = 60
 CANDLE_COUNT = 150
 
@@ -360,9 +360,9 @@ pattern_checks = [p5]
 async def get_candles(symbol):
     try:
         candles = await aibot.get_candles(symbol, TIMEFRAME, CANDLE_COUNT)
-        if not candles or len(candles) < 200:
+        if not candles or len(candles) < 50:
             return None
-        
+        candles = candles[-CANDLE_COUNT:]
         df = pd.DataFrame(candles)
         
         # Ensure required columns exist
