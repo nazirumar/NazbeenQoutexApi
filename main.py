@@ -2,6 +2,7 @@ import os
 import asyncio
 import logging
 import json
+import socket
 from contextlib import asynccontextmanager
 from typing import Optional, Any, Dict, Union
 from datetime import datetime
@@ -18,7 +19,7 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
-# Load session from environment variable if available (for Render deployment)
+# Load session from environment variable if available
 if os.getenv("SESSION_DATA"):
     try:
         session_data = json.loads(os.getenv("SESSION_DATA"))
@@ -28,12 +29,25 @@ if os.getenv("SESSION_DATA"):
     except Exception as e:
         logging.error(f"Failed to load session from environment: {e}")
 
-# Configure logging
+# Configure logging with UTF-8 encoding for Windows
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('quotex_api.log', encoding='utf-8'),
+        logging.StreamHandler()
+    ]
 )
 logger = logging.getLogger(__name__)
+
+# Fix Windows console encoding
+import sys
+if sys.platform == 'win32':
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stderr.reconfigure(encoding='utf-8')
+    except:
+        pass
 
 # Configuration
 class Config:
@@ -42,6 +56,12 @@ class Config:
     LANG = os.getenv("LANG", "en")
     BALANCE_TIMEOUT = int(os.getenv("BALANCE_TIMEOUT", "10"))
     BALANCE_RETRY_INTERVAL = float(os.getenv("BALANCE_RETRY_INTERVAL", "0.3"))
+    
+    # Auto-reconnect settings
+    RECONNECT_DELAY = 5  # seconds between reconnection attempts
+    MAX_RECONNECT_ATTEMPTS = 999999  # virtually unlimited
+    KEEP_ALIVE_INTERVAL = 30  # seconds between health checks
+    NETWORK_CHECK_INTERVAL = 10  # seconds between network checks when disconnected
 
     @classmethod
     def validate(cls):
@@ -50,12 +70,26 @@ class Config:
 
 Config.validate()
 
-# Global state management
+# Network utility
+def check_internet_connection():
+    """Check if internet connection is available."""
+    try:
+        # Try to connect to Google DNS
+        socket.create_connection(("8.8.8.8", 53), timeout=3)
+        return True
+    except OSError:
+        return False
+
+# Global state management with auto-reconnect
 class QuotexClient:
     def __init__(self):
         self._client: Optional[Quotex] = None
         self._lock = asyncio.Lock()
         self._is_connected = False
+        self._keep_alive_task = None
+        self._network_monitor_task = None
+        self._is_shutting_down = False
+        self._last_connection_attempt = None
 
     async def get_client(self) -> Quotex:
         """Get or create Quotex client with connection management."""
@@ -67,55 +101,185 @@ class QuotexClient:
             if self._client is not None and self._is_connected:
                 return self._client
 
+            await self._connect()
+            return self._client
+
+    async def _connect(self):
+        """Internal connection method with retry logic."""
+        attempt = 0
+        while not self._is_shutting_down:
+            attempt += 1
             try:
-                logger.info("Initializing Quotex client connection")
+                # Check internet connection first
+                if not check_internet_connection():
+                    logger.warning(f"No internet connection detected (attempt {attempt})")
+                    await asyncio.sleep(Config.NETWORK_CHECK_INTERVAL)
+                    continue
+
+                logger.info(f"[RECONNECT] Connecting to Quotex (attempt {attempt})")
+                self._last_connection_attempt = datetime.utcnow()
+                
                 self._client = Quotex(
                     email=Config.EMAIL,
                     password=Config.PASSWORD,
                     lang=Config.LANG
                 )
                 
-                # Try to connect with error handling for SystemExit
                 try:
                     await self._client.connect()
                 except SystemExit as e:
-                    # PyQuotex calls exit() when browser automation fails
                     error_msg = (
                         "Browser automation failed. This usually happens in cloud environments. "
                         "Please use a local instance or configure browser dependencies."
                     )
-                    logger.error(f"SystemExit caught during connection: {error_msg}")
+                    logger.error(f"SystemExit caught: {error_msg}")
                     self._client = None
                     self._is_connected = False
                     raise ConnectionError(error_msg)
-                except Exception as conn_error:
-                    logger.error(f"Connection error: {conn_error}")
-                    raise
                 
                 await self._client.change_account("PRACTICE")
                 self._is_connected = True
-                logger.info("Quotex client connected successfully")
-                return self._client
+                
+                logger.info(f"[SUCCESS] Quotex client connected successfully!")
+                
+                # Start monitoring tasks
+                if self._keep_alive_task is None or self._keep_alive_task.done():
+                    self._keep_alive_task = asyncio.create_task(self._keep_alive())
+                
+                if self._network_monitor_task is None or self._network_monitor_task.done():
+                    self._network_monitor_task = asyncio.create_task(self._monitor_network())
+                
+                return
+                
             except ConnectionError:
-                # Re-raise ConnectionError as-is
+                # Re-raise ConnectionError as-is (browser automation issue)
                 raise
             except Exception as e:
-                logger.error(f"Failed to connect Quotex client: {e}")
+                logger.error(f"[ERROR] Connection attempt {attempt} failed: {e}")
                 self._client = None
                 self._is_connected = False
-                raise
+                
+                # Wait before retry
+                logger.info(f"[WAITING] {Config.RECONNECT_DELAY}s before retry...")
+                await asyncio.sleep(Config.RECONNECT_DELAY)
+
+    async def _keep_alive(self):
+        """Periodic health check to maintain connection."""
+        logger.info("[MONITOR] Keep-alive monitor started")
+        
+        while not self._is_shutting_down and self._is_connected:
+            try:
+                await asyncio.sleep(Config.KEEP_ALIVE_INTERVAL)
+                
+                if self._client and self._is_connected:
+                    # Simple health check
+                    balance = await self._client.get_balance()
+                    if balance is not None:
+                        logger.debug(f"[KEEPALIVE] OK - Balance: {balance}")
+                    else:
+                        logger.warning("[KEEPALIVE] Failed - no balance returned")
+                        await self._handle_disconnect("Keep-alive check failed")
+                        
+            except asyncio.CancelledError:
+                logger.info("Keep-alive task cancelled")
+                break
+            except Exception as e:
+                logger.error(f"[ERROR] Keep-alive error: {e}")
+                await self._handle_disconnect(f"Keep-alive exception: {e}")
+
+    async def _monitor_network(self):
+        """Monitor network connectivity."""
+        logger.info("[MONITOR] Network monitor started")
+        
+        while not self._is_shutting_down:
+            try:
+                await asyncio.sleep(Config.NETWORK_CHECK_INTERVAL)
+                
+                if not check_internet_connection():
+                    logger.warning("[NETWORK] Connection lost!")
+                    await self._handle_disconnect("Network connection lost")
+                else:
+                    logger.debug("[NETWORK] Connection OK")
+                    
+            except asyncio.CancelledError:
+                logger.info("Network monitor task cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Network monitor error: {e}")
+
+    async def _handle_disconnect(self, reason: str):
+        """Handle disconnection and attempt reconnection."""
+        if not self._is_connected:
+            return  # Already disconnected
+            
+        logger.warning(f"[DISCONNECT] {reason}")
+        self._is_connected = False
+        
+        async with self._lock:
+            try:
+                if self._client:
+                    try:
+                        await self._client.close()
+                    except:
+                        pass
+                    self._client = None
+                
+                logger.info("[RECONNECT] Attempting to reconnect...")
+                await self._connect()
+                logger.info("[SUCCESS] Reconnection successful!")
+                
+            except Exception as e:
+                logger.error(f"[ERROR] Reconnection failed: {e}")
+
+    async def execute_with_retry(self, operation, *args, **kwargs):
+        """Execute an operation with automatic retry on connection failure."""
+        max_attempts = 3
+        
+        for attempt in range(max_attempts):
+            try:
+                client = await self.get_client()
+                result = await operation(client, *args, **kwargs)
+                return result
+                
+            except Exception as e:
+                logger.error(f"Operation failed (attempt {attempt + 1}/{max_attempts}): {e}")
+                
+                if attempt < max_attempts - 1:
+                    # Mark as disconnected and retry
+                    self._is_connected = False
+                    await asyncio.sleep(Config.RECONNECT_DELAY)
+                else:
+                    raise
 
     async def close(self):
         """Close Quotex client connection."""
+        logger.info("[SHUTDOWN] Shutting down Quotex client...")
+        self._is_shutting_down = True
+        self._is_connected = False
+        
+        # Cancel monitoring tasks
+        if self._keep_alive_task:
+            self._keep_alive_task.cancel()
+            try:
+                await self._keep_alive_task
+            except asyncio.CancelledError:
+                pass
+                
+        if self._network_monitor_task:
+            self._network_monitor_task.cancel()
+            try:
+                await self._network_monitor_task
+            except asyncio.CancelledError:
+                pass
+            
         if self._client:
             try:
                 await self._client.close()
-                logger.info("Quotex client closed successfully")
+                logger.info("[SUCCESS] Quotex client closed successfully")
             except Exception as e:
-                logger.error(f"Error closing Quotex client: {e}")
+                logger.error(f"Error closing client: {e}")
             finally:
                 self._client = None
-                self._is_connected = False
 
 quotex_client = QuotexClient()
 
@@ -123,18 +287,24 @@ quotex_client = QuotexClient()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application startup and shutdown."""
-    logger.info("Application starting up")
-    # Optionally pre-connect on startup
-    # await quotex_client.get_client()
+    logger.info("[STARTUP] Application starting up...")
+    
+    # Pre-connect on startup
+    try:
+        await quotex_client.get_client()
+    except Exception as e:
+        logger.error(f"Startup connection failed (will retry automatically): {e}")
+    
     yield
-    logger.info("Application shutting down")
+    
+    logger.info("[SHUTDOWN] Application shutting down...")
     await quotex_client.close()
 
 # Initialize FastAPI app
 app = FastAPI(
     title="Quotex Trading API",
-    description="Production-ready API for Quotex trading platform integration",
-    version="2.0.0",
+    description="Production-ready API with auto-reconnect for Quotex trading platform",
+    version="2.1.0",
     lifespan=lifespan,
     docs_url="/api/docs",
     redoc_url="/api/redoc",
@@ -154,6 +324,8 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 # Request/Response Models
 class HealthResponse(BaseModel):
     status: str
+    connected: bool
+    last_connection_attempt: Optional[str]
     timestamp: datetime
     service: str = "quotex-api"
 
@@ -193,10 +365,6 @@ class TradeRequest(BaseModel):
             raise ValueError("Direction must be 'call' or 'put'")
         return v.lower()
 
-    @validator('pair')
-    def validate_pair(cls, v):
-        return v
-
 class TradeResponse(BaseModel):
     success: bool
     trade_id: Optional[str] = None
@@ -204,20 +372,10 @@ class TradeResponse(BaseModel):
     message: Optional[str] = None
     timestamp: datetime
 
-    class Config:
-        json_encoders = {
-            datetime: lambda v: v.isoformat()
-        }
-
 class ErrorResponse(BaseModel):
     error: str
     detail: Optional[str] = None
     timestamp: datetime
-
-    class Config:
-        json_encoders = {
-            datetime: lambda v: v.isoformat()
-        }
 
 # Exception handler
 @app.exception_handler(HTTPException)
@@ -241,13 +399,15 @@ async def http_exception_handler(request, exc):
     summary="Health check endpoint"
 )
 async def health_check():
-    """Check if the API service is running."""
+    """Check if the API service is running and connected."""
     return HealthResponse(
-        status="healthy",
+        status="healthy" if quotex_client._is_connected else "degraded",
+        connected=quotex_client._is_connected,
+        last_connection_attempt=quotex_client._last_connection_attempt.isoformat() if quotex_client._last_connection_attempt else None,
         timestamp=datetime.utcnow()
     )
 
-# Balance endpoint
+# Balance endpoint with auto-retry
 @app.get(
     "/api/v1/balance",
     response_model=BalanceResponse,
@@ -255,35 +415,23 @@ async def health_check():
     summary="Get account balance"
 )
 async def get_balance():
-    """
-    Retrieve current account balance.
-
-    Returns:
-        Account balance information including currency and account type
-    """
-    try:
-        client = await quotex_client.get_client()
-
-        # Retry logic with timeout
+    """Retrieve current account balance with auto-reconnect."""
+    async def _get_balance(client):
         attempts = int(Config.BALANCE_TIMEOUT / Config.BALANCE_RETRY_INTERVAL)
         for attempt in range(attempts):
             balance = await client.get_balance()
             if balance is not None:
                 logger.info(f"Balance retrieved: {balance}")
-                return BalanceResponse(
-                    balance=float(balance),
-                    timestamp=datetime.utcnow()
-                )
+                return float(balance)
             await asyncio.sleep(Config.BALANCE_RETRY_INTERVAL)
-
-        logger.error("Balance timeout - no response from Quotex")
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="Balance request timed out"
+        raise TimeoutError("Balance request timed out")
+    
+    try:
+        balance = await quotex_client.execute_with_retry(_get_balance)
+        return BalanceResponse(
+            balance=balance,
+            timestamp=datetime.utcnow()
         )
-
-    except HTTPException:
-        raise
     except Exception as e:
         logger.error(f"Balance retrieval error: {e}")
         raise HTTPException(
@@ -299,160 +447,36 @@ async def get_balance():
     summary="Get candlestick data"
 )
 async def get_candles(request: CandleRequest):
-    """
-    Retrieve OHLC candlestick data for a trading pair.
-
-    Args:
-        request: Candle request parameters
-
-    Returns:
-        Candlestick data for the specified pair and timeframe
-    """
-    try:
-        client = await quotex_client.get_client()
-
-        logger.info(f"Fetching candles: {request.pair} @ {request.timeframe}s")
+    """Retrieve OHLC candlestick data with auto-reconnect."""
+    async def _get_candles(client):
+        logger.info(f"Fetching candles: {request.pair} @ {request.timeframe}s, limit: {request.limit}")
         candles = await client.get_candle_v2(request.pair, request.timeframe)
-
+        
         if candles is None:
             candles = []
-
+        
+        # Return the requested number of candles (up to what's available)
+        if len(candles) > request.limit:
+            candles = candles[-request.limit:]
+        
+        logger.info(f"Returning {len(candles)} candles for {request.pair}")
+        return candles
+    
+    try:
+        candles = await quotex_client.execute_with_retry(_get_candles)
         return CandleResponse(
             pair=request.pair,
             timeframe=request.timeframe,
             candles=candles,
-            count=500,
+            count=len(candles),
             timestamp=datetime.utcnow()
         )
-
     except Exception as e:
         logger.error(f"Candle retrieval error: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to retrieve candles: {str(e)}"
         )
-
-
-# WebSocket endpoint for real-time candles
-@app.websocket("/ws/candles/{pair}/{timeframe}")
-async def websocket_candles(websocket: WebSocket, pair: str, timeframe: int):
-    """
-    WebSocket endpoint for streaming live candle data.
-    
-    Args:
-        websocket: WebSocket connection
-        pair: Trading pair (e.g., 'EURUSD_otc')
-        timeframe: Timeframe in seconds (e.g., 60 for 1 minute)
-    
-    Usage:
-        Connect to: ws://localhost:8000/ws/candles/EURUSD_otc/60
-    """
-    await websocket.accept()
-    logger.info(f"WebSocket connected: {pair} @ {timeframe}s")
-    
-    client = None
-    asset_name = None
-    
-    try:
-        # Get Quotex client
-        client = await quotex_client.get_client()
-        
-        # Validate and get asset
-        asset_name, asset_data = await client.get_available_asset(pair, force_open=True)
-        
-        if not asset_data or len(asset_data) < 3:
-            await websocket.send_json({
-                "error": f"Asset {pair} not found or unavailable",
-                "timestamp": datetime.utcnow().isoformat()
-            })
-            await websocket.close()
-            return
-        
-        if not asset_data[2]:
-            await websocket.send_json({
-                "error": f"Asset {pair} is currently closed",
-                "timestamp": datetime.utcnow().isoformat()
-            })
-            await websocket.close()
-            return
-        
-        # Start real-time price subscription
-        await client.start_realtime_price(asset_name, timeframe)
-        logger.info(f"Started real-time subscription for {asset_name}")
-        
-        # Send initial connection confirmation
-        await websocket.send_json({
-            "status": "connected",
-            "pair": pair,
-            "asset_name": asset_name,
-            "timeframe": timeframe,
-            "timestamp": datetime.utcnow().isoformat()
-        })
-        
-        # Stream candle data
-        last_candle_time = None
-        update_interval = min(1, timeframe / 10)  # Update at least 10 times per candle
-        
-        while True:
-            try:
-                # Get latest candle data
-                candle_data = await client.get_realtime_price(asset_name)
-                
-                if candle_data and len(candle_data) > 0:
-                    latest_candle = candle_data[-1]
-                    current_time = latest_candle.get('time')
-                    
-                    # Only send if it's a new candle or significant update
-                    if current_time != last_candle_time:
-                        await websocket.send_json({
-                            "type": "candle",
-                            "pair": pair,
-                            "timeframe": timeframe,
-                            "data": latest_candle,
-                            "timestamp": datetime.utcnow().isoformat()
-                        })
-                        last_candle_time = current_time
-                        logger.debug(f"Sent candle update: {pair} @ {latest_candle.get('time')}")
-                
-                await asyncio.sleep(update_interval)
-                
-            except WebSocketDisconnect:
-                logger.info(f"WebSocket disconnected by client: {pair}")
-                break
-            except Exception as e:
-                logger.error(f"Error in WebSocket stream loop: {e}")
-                await websocket.send_json({
-                    "error": f"Stream error: {str(e)}",
-                    "timestamp": datetime.utcnow().isoformat()
-                })
-                await asyncio.sleep(1)  # Brief pause before retrying
-                
-    except WebSocketDisconnect:
-        logger.info(f"WebSocket disconnected during setup: {pair}")
-    except Exception as e:
-        logger.error(f"WebSocket error for {pair}: {e}", exc_info=True)
-        try:
-            await websocket.send_json({
-                "error": f"Connection error: {str(e)}",
-                "timestamp": datetime.utcnow().isoformat()
-            })
-        except:
-            pass
-    finally:
-        # Cleanup
-        if client and asset_name:
-            try:
-                client.stop_candles_stream(asset_name)
-                logger.info(f"Stopped real-time subscription for {asset_name}")
-            except Exception as e:
-                logger.error(f"Error stopping subscription: {e}")
-        
-        try:
-            await websocket.close()
-        except:
-            pass
-        
-        logger.info(f"WebSocket connection closed: {pair}")
 
 # Trade endpoint
 @app.post(
@@ -462,49 +486,49 @@ async def websocket_candles(websocket: WebSocket, pair: str, timeframe: int):
     summary="Place a trade"
 )
 async def place_trade(request: TradeRequest):
-    """
-    Execute a trade on the Quotex platform.
-
-    Args:
-        request: Trade parameters including pair, amount, direction, and duration
-
-    Returns:
-        Trade execution result
-    """
-    try:
-        client = await quotex_client.get_client()
+    """Execute a trade with auto-reconnect."""
+    async def _place_trade(client):
+        # Cast amount to int if it's a whole number, essentially
+        trade_amount = int(request.amount) if request.amount == int(request.amount) else request.amount
+        
+        # Try to get currency for logging
+        currency = "Unknown"
+        try:
+            if hasattr(client, 'api') and hasattr(client.api, 'profile'):
+                currency = getattr(client.api.profile, 'currency_code', 'Unknown')
+        except Exception:
+            pass
 
         logger.info(
             f"Placing trade: {request.pair} | "
-            f"{request.direction} | ${request.amount} | {request.duration}s"
+            f"{request.direction} | ${trade_amount} (type: {type(trade_amount)}) | "
+            f"Currency: {currency} | {request.duration}s"
         )
-
-        result = await client.buy(
+        return await client.buy(
             asset=request.pair,
-            amount=request.amount,
+            amount=trade_amount,
             direction=request.direction,
             duration=request.duration
         )
-
-        # Handle tuple response from pyquotex
+    
+    try:
+        result = await quotex_client.execute_with_retry(_place_trade)
+        
         success = False
         trade_id = None
         result_data = None
         message = None
 
         if result is not None:
-            # pyquotex returns a tuple: (success: bool, data: dict/str)
             if isinstance(result, tuple):
                 success = result[0] if len(result) > 0 else False
                 result_data = result[1] if len(result) > 1 else None
 
-                # Extract trade_id if available
                 if isinstance(result_data, dict):
                     trade_id = result_data.get("id") or result_data.get("trade_id")
                     message = result_data.get("message", "Trade executed")
                 elif isinstance(result_data, str):
                     message = result_data
-            # Fallback for dict response
             elif isinstance(result, dict):
                 success = result.get("isSuccessful", False)
                 trade_id = result.get("id")
@@ -512,9 +536,9 @@ async def place_trade(request: TradeRequest):
                 message = result.get("message", "Trade executed")
 
         if success:
-            logger.info(f"Trade successful: id={trade_id}")
+            logger.info(f"[TRADE SUCCESS] Trade ID: {trade_id}")
         else:
-            logger.warning(f"Trade failed: {result_data}")
+            logger.warning(f"[TRADE FAILED] {result_data}")
 
         return TradeResponse(
             success=success,
@@ -537,7 +561,10 @@ async def root():
     """API information endpoint."""
     return {
         "service": "Quotex Trading API",
-        "version": "2.0.0",
+        "version": "2.1.0",
+        "status": "running",
+        "connected": quotex_client._is_connected,
+        "features": ["auto-reconnect", "network-monitoring", "keep-alive"],
         "docs": "/api/docs",
         "health": "/health"
     }

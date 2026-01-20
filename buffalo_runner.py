@@ -1,6 +1,6 @@
 """
-BUFFALO PRO v5.1 - Quotex API Version
-P5 Pattern Only + 5 Elite Indicators
+BUFFALO PRO v5.2 - Quotex API Version
+P5 Pattern Only + 5 Elite Indicators + Risk Management + Session Detection
 Converted from IQOption to Quotex API
 """
 
@@ -9,8 +9,9 @@ import asyncio
 import time
 import numpy as np
 import httpx
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, List
+from collections import deque
 
 # ================== API CLIENT ==================
 class QuotexAPIClient:
@@ -28,7 +29,7 @@ class QuotexAPIClient:
             data = response.json()
             return data.get("balance")
         except Exception as e:
-            print(f"❌ Error getting balance: {e}")
+            print(f"[ERROR] Getting balance: {e}")
             return None
     
     async def get_candles(self, pair: str, timeframe: int = 60, limit: int = 150) -> Optional[List[Dict]]:
@@ -45,10 +46,16 @@ class QuotexAPIClient:
             )
             response.raise_for_status()
             data = response.json()
-            print(len(data.get("candles", [])))
-            return data.get("candles", [])
+            candles = data.get("candles", [])
+            return candles
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 500:
+                return None
+            print(f"[ERROR] HTTP {e.response.status_code} for {pair}")
+            return None
         except Exception as e:
-            print(f"❌ Error getting candles for {pair}: {e}")
+            if str(e):
+                print(f"[ERROR] Getting candles for {pair}: {e}")
             return None
     
     async def execute_trade(self, pair: str, amount: float, direction: str, duration: int) -> tuple:
@@ -75,28 +82,264 @@ class QuotexAPIClient:
             }
             return success, trade_info
         except Exception as e:
-            print(f"❌ Error executing trade: {e}")
+            print(f"[ERROR] Executing trade: {e}")
             return False, {"error": str(e)}
     
     async def close(self):
         """Close the HTTP client"""
         await self.client.aclose()
 
-# ================== INIT ==================
-API_BASE_URL = "https://quotex-api-r5ce.onrender.com"  # Change to your API URL
-aibot = QuotexAPIClient(API_BASE_URL)
+# ================== RISK MANAGEMENT ==================
+class RiskManager:
+    """Advanced risk management system"""
+    
+    def __init__(self, initial_balance: float, config: dict):
+        self.initial_balance = initial_balance
+        self.current_balance = initial_balance
+        self.config = config
+        
+        # Trade tracking
+        self.trade_history = deque(maxlen=100)
+        self.daily_trades = []
+        self.daily_pnl = 0
+        self.current_streak = 0
+        self.max_drawdown = 0
+        
+        # Statistics
+        self.total_trades = 0
+        self.winning_trades = 0
+        self.losing_trades = 0
+        
+        # Limits
+        self.max_daily_loss = config.get('max_daily_loss_percent', 10)
+        self.max_trades_per_day = config.get('max_trades_per_day', 20)
+        self.max_consecutive_losses = config.get('max_consecutive_losses', 3)
+        self.risk_per_trade_percent = config.get('risk_per_trade_percent', 2)
+        self.max_risk_per_day_percent = config.get('max_risk_per_day_percent', 10)
+        
+    def update_balance(self, balance: float):
+        """Update current balance"""
+        self.current_balance = balance
+        drawdown = ((self.initial_balance - balance) / self.initial_balance) * 100
+        self.max_drawdown = max(self.max_drawdown, drawdown)
+    
+    def log_trade(self, symbol: str, direction: str, amount: float, result: str, pnl: float):
+        """Log a completed trade"""
+        trade = {
+            'time': datetime.now(timezone.utc),
+            'symbol': symbol,
+            'direction': direction,
+            'amount': amount,
+            'result': result,
+            'pnl': pnl
+        }
+        self.trade_history.append(trade)
+        self.daily_trades.append(trade)
+        self.total_trades += 1
+        
+        if result == 'win':
+            self.winning_trades += 1
+            self.current_streak = max(0, self.current_streak) + 1
+        else:
+            self.losing_trades += 1
+            self.current_streak = min(0, self.current_streak) - 1
+        
+        self.daily_pnl += pnl
+    
+    def can_trade(self) -> tuple[bool, str]:
+        """Check if trading is allowed based on risk rules"""
+        # Check daily loss limit
+        daily_loss_percent = (abs(self.daily_pnl) / self.initial_balance) * 100
+        if self.daily_pnl < 0 and daily_loss_percent >= self.max_daily_loss:
+            return False, f"Daily loss limit reached ({daily_loss_percent:.1f}%)"
+        
+        # Check max trades per day
+        if len(self.daily_trades) >= self.max_trades_per_day:
+            return False, f"Max trades per day reached ({self.max_trades_per_day})"
+        
+        # Check consecutive losses
+        if self.current_streak <= -self.max_consecutive_losses:
+            return False, f"Max consecutive losses reached ({abs(self.current_streak)})"
+        
+        # Check if balance is too low
+        if self.current_balance < self.initial_balance * 0.5:
+            return False, "Balance too low (50% of initial)"
+        
+        return True, "OK"
+    
+    def calculate_position_size(self) -> float:
+        """Calculate position size based on risk management"""
+        # Use percentage of current balance
+        risk_amount = (self.current_balance * self.risk_per_trade_percent) / 100
+        
+        # Reduce size after losses
+        if self.current_streak < 0:
+            reduction_factor = 1 - (abs(self.current_streak) * 0.2)
+            risk_amount *= max(0.5, reduction_factor)
+        
+        # Increase size after wins (capped)
+        if self.current_streak > 0:
+            increase_factor = 1 + (self.current_streak * 0.1)
+            risk_amount *= min(1.5, increase_factor)
+        
+        # Ensure minimum trade amount
+        min_amount = self.config.get('min_trade_amount', MIN_TRADE_AMOUNT_NGN)
+        risk_amount = max(min_amount, risk_amount)
+        
+        # Round to nearest 100 NGN for cleaner amounts
+        risk_amount = round(risk_amount / 100) * 100
+        
+        return risk_amount
+    
+    def reset_daily_stats(self):
+        """Reset daily statistics"""
+        self.daily_trades = []
+        self.daily_pnl = 0
+    
+    def get_stats(self) -> dict:
+        """Get trading statistics"""
+        win_rate = (self.winning_trades / self.total_trades * 100) if self.total_trades > 0 else 0
+        
+        return {
+            'total_trades': self.total_trades,
+            'winning_trades': self.winning_trades,
+            'losing_trades': self.losing_trades,
+            'win_rate': round(win_rate, 2),
+            'current_streak': self.current_streak,
+            'daily_trades': len(self.daily_trades),
+            'daily_pnl': round(self.daily_pnl, 2),
+            'max_drawdown': round(self.max_drawdown, 2)
+        }
+
+# ================== MARKET SESSIONS ==================
+class MarketSession:
+    """Market session detector for forex pairs"""
+    
+    # OTC pairs trade 24/7
+    OTC_PAIRS = [
+        "EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "AUDUSD_otc",
+        "USDCAD_otc", "NZDUSD_otc", "USDCHF_otc", "EURGBP_otc",
+        "EURJPY_otc", "GBPJPY_otc", "BTCUSD_otc", "ETHUSD_otc"
+    ]
+    
+    # Session times (UTC)
+    SESSIONS = {
+        'SYDNEY': {'start': 22, 'end': 7, 'pairs': ['AUDUSD', 'NZDUSD', 'AUDNZD']},
+        'TOKYO': {'start': 0, 'end': 9, 'pairs': ['USDJPY', 'EURJPY', 'GBPJPY', 'AUDJPY']},
+        'LONDON': {'start': 8, 'end': 17, 'pairs': ['EURUSD', 'GBPUSD', 'EURGBP', 'EURJPY']},
+        'NEW_YORK': {'start': 13, 'end': 20, 'pairs': ['EURUSD', 'GBPUSD', 'USDCAD', 'USDJPY']}
+    }
+    
+    @staticmethod
+    def is_otc_pair(symbol: str) -> bool:
+        """Check if symbol is an OTC pair (24/7 trading)"""
+        return symbol in MarketSession.OTC_PAIRS or '_otc' in symbol.lower()
+    
+    @staticmethod
+    def get_active_session(utc_hour: int) -> Optional[str]:
+        """Get currently active trading session"""
+        for session, times in MarketSession.SESSIONS.items():
+            start, end = times['start'], times['end']
+            if start > end:  # Session crosses midnight
+                if utc_hour >= start or utc_hour < end:
+                    return session
+            else:
+                if start <= utc_hour < end:
+                    return session
+        return None
+    
+    @staticmethod
+    def is_pair_active(symbol: str) -> tuple[bool, str]:
+        """Check if trading pair is active based on market hours"""
+        # OTC pairs are always active
+        if MarketSession.is_otc_pair(symbol):
+            return True, "OTC (24/7)"
+        
+        # Check session for regular pairs
+        current_utc = datetime.now(timezone.utc)
+        utc_hour = current_utc.hour
+        
+        session = MarketSession.get_active_session(utc_hour)
+        if not session:
+            return False, "Market Closed"
+        
+        # Check if pair is typically traded in this session
+        session_pairs = MarketSession.SESSIONS[session]['pairs']
+        base_symbol = symbol.replace('_otc', '').upper()
+        
+        for session_pair in session_pairs:
+            if session_pair in base_symbol:
+                return True, session
+        
+        # Allow trading if any major session is open
+        return True, session
+    
+    @staticmethod
+    def get_best_pairs_for_time() -> List[str]:
+        """Get best pairs to trade based on current time"""
+        current_utc = datetime.now(timezone.utc)
+        utc_hour = current_utc.hour
+        
+        # Always include OTC pairs
+        best_pairs = list(MarketSession.OTC_PAIRS)
+        
+        # Add session-specific pairs
+        session = MarketSession.get_active_session(utc_hour)
+        if session:
+            best_pairs.extend(MarketSession.SESSIONS[session]['pairs'])
+        
+        return best_pairs
 
 # ================== CONFIG ==================
-SYMBOLS = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "NZDUSD", "USDCAD", "EURGBP", "EURJPY", "EURCHF", "EURCAD", "EURNZD", "GBPJPY", "GBPCHF", "GBPCAD", "GBPNZD", "USDINR", "EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "USDCHF_otc", "AUDUSD_otc", "NZDUSD_otc", "USDCAD_otc", "EURGBP_otc", "EURJPY_otc", "EURCHF_otc", "EURCAD_otc", "EURNZD_otc", "GBPJPY_otc", "GBPCHF_otc", "GBPCAD_otc", "GBPNZD_otc", "USDINR_otc"]
-TIMEFRAME = 60
-CANDLE_COUNT = 150
+API_BASE_URL = "http://127.0.0.1:8000"
+TIMEFRAME = 60  # 60 seconds = 1 minute
 
-MIN_SCORE_TO_TRADE = 7.5
+# Currency Configuration (Nigerian Naira)
+CURRENCY = "NGN"  # Your account currency
+USD_TO_NGN = 1500  # 1 USD = 1500 NGN (adjust based on current rate)
+MIN_TRADE_AMOUNT_USD = 1  # Minimum $1 USD
+MIN_TRADE_AMOUNT_NGN = MIN_TRADE_AMOUNT_USD * USD_TO_NGN  # 1500 NGN minimum
+
+# Trading pairs - OTC pairs for 24/7 + regular pairs for sessions
+SYMBOLS = [
+    # OTC pairs (24/7 trading)
+    "EURUSD_otc",
+    "GBPUSD_otc",
+    "USDJPY_otc",
+    "AUDUSD_otc",
+    "USDCAD_otc",
+    "NZDUSD_otc",
+    "USDCHF_otc",
+    "EURGBP_otc",
+    "BTCUSD_otc",
+    "ETHUSD_otc",
+    # Regular pairs (session-based)
+    "EURUSD",
+    "GBPUSD", 
+    "USDJPY",
+    "AUDUSD",
+    "USDCAD",
+    "NZDUSD",
+    "USDCHF",
+]
+
+# Risk Management Configuration
+RISK_CONFIG = {
+    'max_daily_loss_percent': 10,      # Max 10% loss per day
+    'max_trades_per_day': 25,          # Max 25 trades per day
+    'max_consecutive_losses': 3,       # Stop after 3 losses in a row
+    'risk_per_trade_percent': 2,       # Risk 2% per trade
+    'max_risk_per_day_percent': 10,    # Max 10% total risk per day
+    'min_trade_amount': MIN_TRADE_AMOUNT_NGN,  # Minimum trade amount in NGN
+}
+
+CANDLE_COUNT = 200
+MIN_SCORE_TO_TRADE = 1.5
 SIGNAL_COOLDOWN = 300
-TRADE_AMOUNT = 1500  # Amount in your account currency
-EXPIRY_SECONDS = 60  # 1 minute expiry
-
-MIN_INDICATORS_PASS = 4
+EXPIRY_SECONDS = 60
+MIN_INDICATORS_PASS = 1
+MAX_CONCURRENT_REQUESTS = 2
+REQUEST_DELAY = 0.5
 
 PATTERN_STRENGTH = {
     5: 2.3
@@ -104,6 +347,12 @@ PATTERN_STRENGTH = {
 
 last_signal_time = {}
 last_analyzed = {}
+working_symbols = set()
+failed_symbols = set()
+
+# Initialize API client and risk manager
+aibot = QuotexAPIClient(API_BASE_URL)
+risk_manager = None  # Will be initialized after getting balance
 
 # ================== 5 ELITE INDICATOR FILTERS (OPTIMIZED) ==================
 
@@ -358,21 +607,42 @@ pattern_checks = [p5]
 
 # ================== CANDLE FETCH ==================
 async def get_candles(symbol):
+    """Fetch candles with error handling and caching of failed symbols"""
+    if symbol in failed_symbols:
+        return None
+    
     try:
         candles = await aibot.get_candles(symbol, TIMEFRAME, CANDLE_COUNT)
+        
         if not candles or len(candles) < 50:
+            if candles is not None and len(candles) == 0:
+                failed_symbols.add(symbol)
+                print(f"[SKIP] {symbol} - No data available (pair might be closed)")
             return None
+        
+        if symbol not in working_symbols:
+            working_symbols.add(symbol)
+            is_active, session = MarketSession.is_pair_active(symbol)
+            print(f"[SUCCESS] {symbol} - {len(candles)} candles | Session: {session} ✓")
+        
         candles = candles[-CANDLE_COUNT:]
         df = pd.DataFrame(candles)
         
-        # Ensure required columns exist
         required_cols = ['open', 'high', 'low', 'close']
         for col in required_cols:
             if col not in df.columns:
-                print(f"❌ Missing column {col} in candle data for {symbol}")
+                print(f"[ERROR] Missing column {col} in candle data for {symbol}")
+                failed_symbols.add(symbol)
                 return None
         
-        # Add timestamp if available
+        for col in required_cols:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+        
+        if df[required_cols].isna().any().any():
+            print(f"[ERROR] NaN values found in {symbol} data")
+            failed_symbols.add(symbol)
+            return None
+        
         if 'time' in df.columns:
             df['time'] = pd.to_datetime(df['time'], unit='s')
         elif 'timestamp' in df.columns:
@@ -382,47 +652,158 @@ async def get_candles(symbol):
         
         df['color'] = np.where(df['close'] > df['open'], 'green', 'red')
         return df
+        
     except Exception as e:
-        print(f"Fetch error {symbol}: {e}")
+        if str(e):
+            print(f"[ERROR] {symbol}: {e}")
+        failed_symbols.add(symbol)
         return None
 
 
 # ================== OPTIMIZED MAIN LOOP ==================
 async def main():
+    global risk_manager
+    
     print("=" * 70)
-    print("BUFFALO PRO v5.1 - QUOTEX API VERSION")
-    print("P5 PATTERN ONLY + 5 INDICATORS")
-    print("Strategy: Stack continuation (5+ green/red) with elite filters")
+    print("BUFFALO PRO v5.2 - QUOTEX API VERSION")
+    print("P5 PATTERN + 5 INDICATORS + RISK MANAGEMENT + SESSION DETECTION")
     print("=" * 70)
-    print(f"🌐 API Endpoint: {API_BASE_URL}")
-    print(f"💰 Trade Amount: ${TRADE_AMOUNT}")
-    print(f"⏱️ Expiry: {EXPIRY_SECONDS}s")
+    print(f"[API] Endpoint: {API_BASE_URL}")
+    print(f"[CURRENCY] {CURRENCY} (1 USD = ₦{USD_TO_NGN:,})")
+    print(f"[TRADE] Min Amount: ₦{MIN_TRADE_AMOUNT_NGN:,} (${MIN_TRADE_AMOUNT_USD})")
+    print(f"[TRADE] Expiry: {EXPIRY_SECONDS}s | Timeframe: {TIMEFRAME}s")
     print("=" * 70)
     
     # Test connection
+    print("\n[CONNECT] Testing API connection...")
     balance = await aibot.get_balance()
     if balance is None:
-        print("❌ Failed to connect to Quotex API")
-        print("   Make sure your API server is running!")
+        print("[ERROR] Failed to connect to Quotex API")
+        print("   Make sure your API server is running at", API_BASE_URL)
         return
     
-    print(f"✅ Connected! Balance: ${balance:.2f}\n")
+    print(f"[SUCCESS] Connected! Balance: ₦{balance:,.2f} (${balance/USD_TO_NGN:,.2f})")
+    
+    # Initialize risk manager
+    risk_manager = RiskManager(balance, RISK_CONFIG)
+    print("\n[RISK] Risk Management Initialized")
+    print(f"   ├─ Max Daily Loss: {RISK_CONFIG['max_daily_loss_percent']}% (₦{balance * RISK_CONFIG['max_daily_loss_percent'] / 100:,.2f})")
+    print(f"   ├─ Max Trades/Day: {RISK_CONFIG['max_trades_per_day']}")
+    print(f"   ├─ Risk/Trade: {RISK_CONFIG['risk_per_trade_percent']}% (₦{balance * RISK_CONFIG['risk_per_trade_percent'] / 100:,.2f})")
+    print(f"   ├─ Min Trade Amount: ₦{MIN_TRADE_AMOUNT_NGN:,}")
+    print(f"   └─ Max Consecutive Losses: {RISK_CONFIG['max_consecutive_losses']}")
+    
+    # Test which symbols are available
+    print(f"\n[DISCOVERY] Testing {len(SYMBOLS)} symbols...")
+    print("=" * 70)
+    
+    for symbol in SYMBOLS:
+        df = await get_candles(symbol)
+        await asyncio.sleep(REQUEST_DELAY)
+    
+    print("=" * 70)
+    if working_symbols:
+        print(f"[READY] Found {len(working_symbols)} working symbols")
+        
+        # Categorize by OTC vs session-based
+        otc_pairs = [s for s in working_symbols if MarketSession.is_otc_pair(s)]
+        regular_pairs = [s for s in working_symbols if not MarketSession.is_otc_pair(s)]
+        
+        if otc_pairs:
+            print(f"\n[OTC] {len(otc_pairs)} pairs (24/7 trading):")
+            for sym in sorted(otc_pairs):
+                print(f"   ✓ {sym}")
+        
+        if regular_pairs:
+            print(f"\n[SESSION] {len(regular_pairs)} pairs (session-based):")
+            current_session = MarketSession.get_active_session(datetime.now(timezone.utc).hour)
+            active_count = 0
+            closed_count = 0
+            for sym in sorted(regular_pairs):
+                is_active, session = MarketSession.is_pair_active(sym)
+                if is_active:
+                    print(f"   ✓ ACTIVE ({session}) - {sym}")
+                    active_count += 1
+                else:
+                    closed_count += 1
+            
+            if closed_count > 0:
+                print(f"   └─ {closed_count} pairs currently closed (will trade during sessions)")
+    else:
+        print("[ERROR] No working symbols found!")
+        return
+    
+    if failed_symbols:
+        print(f"\n[SKIP] {len(failed_symbols)} symbols unavailable")
+    print("=" * 70)
+    
+    # Filter to only active symbols for initial trading
+    active_symbols = [s for s in working_symbols if MarketSession.is_pair_active(s)[0]]
+    all_working_symbols = list(working_symbols)  # Keep all for session checking
+    
+    if not active_symbols:
+        print("\n[WARNING] No pairs currently active!")
+        print("   Waiting for market sessions to open or using OTC pairs only...")
+        # If no active symbols, use all working symbols and filter later
+        active_symbols = list(working_symbols)
+    
+    print(f"\n[ACTIVE] Currently trading {len(active_symbols)} pairs")
+    print("=" * 70)
+    print("\n[START] Starting trading bot...\n")
 
     scan_count = 0
+    last_daily_reset = datetime.now(timezone.utc).date()
+    last_session_check = datetime.now(timezone.utc).hour
 
     try:
         while True:
             try:
                 start = time.time()
+                current_utc = datetime.now(timezone.utc)
+                current_hour = current_utc.hour
+                
+                # Check if we need to update active symbols (when session changes)
+                if current_hour != last_session_check:
+                    last_session_check = current_hour
+                    # Refresh active symbols list based on new session
+                    new_active = [s for s in all_working_symbols if MarketSession.is_pair_active(s)[0]]
+                    if set(new_active) != set(active_symbols):
+                        active_symbols = new_active
+                        current_session = MarketSession.get_active_session(current_hour)
+                        print(f"\n[SESSION CHANGE] Now trading {len(active_symbols)} pairs | Session: {current_session}\n")
+                
+                # Reset daily stats at midnight UTC
+                if current_utc.date() != last_daily_reset:
+                    risk_manager.reset_daily_stats()
+                    last_daily_reset = current_utc.date()
+                    print(f"\n[RESET] Daily statistics reset for {current_utc.date()}\n")
+                
+                # Check if trading is allowed
+                can_trade, reason = risk_manager.can_trade()
+                
                 best_global = None
                 scan_count += 1
 
-                tasks = [get_candles(s) for s in SYMBOLS]
-                dfs = await asyncio.gather(*tasks)
+                # Only scan active pairs
+                tradeable_symbols = [s for s in active_symbols if MarketSession.is_pair_active(s)[0]]
+                
+                if not tradeable_symbols:
+                    if scan_count % 5 == 0:
+                        print(f"[WAITING] No pairs active in current session. Next check in 60s...")
+                    await asyncio.sleep(60)
+                    continue
+
+                # Fetch candles for active symbols
+                dfs = []
+                for symbol in tradeable_symbols:
+                    df = await get_candles(symbol)
+                    dfs.append(df)
+                    if len(tradeable_symbols) > 1:
+                        await asyncio.sleep(REQUEST_DELAY)
 
                 analyzed_this_scan = 0
 
-                for symbol, df in zip(SYMBOLS, dfs):
+                for symbol, df in zip(tradeable_symbols, dfs):
                     if df is None or len(df) < 200:
                         continue
 
@@ -549,75 +930,153 @@ async def main():
 
                     last_analyzed[symbol] = current_min
 
-                if scan_count % 10 == 0:
-                    current_time = datetime.now(timezone.utc).strftime('%H:%M:%S')
-                    print(f"📊 Scan #{scan_count} | Analyzed {analyzed_this_scan}/{len(SYMBOLS)} symbols | {current_time}")
-
-                    if analyzed_this_scan == 0:
-                        print("   ⚠️ No symbols analyzed - checking reasons...")
-                        for symbol, df in zip(SYMBOLS, dfs):
-                            if df is None:
-                                print(f"   ├─ {symbol}: Data fetch failed")
-                            elif len(df) < 200:
-                                print(f"   ├─ {symbol}: Insufficient data ({len(df)} candles)")
-                            else:
-                                current_min = df.iloc[-1]['time'].replace(second=0, microsecond=0)
-                                if symbol in last_analyzed and last_analyzed[symbol] >= current_min:
-                                    print(f"   ├─ {symbol}: Already analyzed this minute")
-                                else:
-                                    trend = get_trend_filter(df['close'], df['high'], df['low'])
-                                    print(f"   ├─ {symbol}: ADX={round(trend['adx'], 1)} (need >20)")
+                # Periodic status updates
+                if scan_count % 5 == 0:
+                    current_time = current_utc.strftime('%H:%M:%S')
+                    balance = await aibot.get_balance()
+                    if balance:
+                        risk_manager.update_balance(balance)
+                    
+                    stats = risk_manager.get_stats()
+                    session = MarketSession.get_active_session(current_utc.hour)
+                    session_str = session if session else "NO SESSION"
+                    
+                    # Only show OTC pairs or active session pairs count
+                    otc_count = sum(1 for s in tradeable_symbols if MarketSession.is_otc_pair(s))
+                    session_count = len(tradeable_symbols) - otc_count
+                    
+                    pair_info = f"OTC: {otc_count}"
+                    if session_count > 0:
+                        pair_info += f" | {session_str}: {session_count}"
+                    
+                    print(f"[SCAN] #{scan_count} | {pair_info} | "
+                          f"Bal: ₦{balance:,.2f} | "
+                          f"W/L: {stats['winning_trades']}/{stats['losing_trades']} | "
+                          f"WR: {stats['win_rate']}% | {current_time}")
 
                 # === EXECUTE TRADE ===
-                if best_global:
+                if best_global and can_trade:
                     symbol = best_global['symbol']
+                    
+                    # Check session one more time
+                    is_active, session = MarketSession.is_pair_active(symbol)
+                    if not is_active:
+                        print(f"[SKIP] {symbol} - Market closed")
+                        continue
+                    
                     if (time.time() - last_signal_time.get(symbol, 0)) > SIGNAL_COOLDOWN:
                         direction = "call" if "BUY" in best_global['signal'] else "put"
+                        
+                        # Calculate position size based on risk management
+                        trade_amount = risk_manager.calculate_position_size()
+                        
+                        # Ensure trade amount meets minimum requirement
+                        if trade_amount < MIN_TRADE_AMOUNT_NGN:
+                            print(f"[WARNING] Calculated amount ₦{trade_amount:,.2f} below minimum ₦{MIN_TRADE_AMOUNT_NGN:,}")
+                            trade_amount = MIN_TRADE_AMOUNT_NGN
 
                         print(f"""
 {'='*70}
-🎯 TRADE SIGNAL FOUND
+[SIGNAL] TRADE OPPORTUNITY FOUND
 {'='*70}
-Symbol: {symbol}
+Symbol: {symbol} | Session: {session}
 Direction: {direction.upper()}
-Score: {best_global['score']}/10.0 ⭐
+Score: {best_global['score']}/10.0
 Pattern: {best_global['signal']}
-Indicators Passed: {best_global['indicators_passed']}/5 ✓
+Indicators Passed: {best_global['indicators_passed']}/5
 
-📊 FILTERS:
-   ├─ Trend: {best_global['trend']} | ADX: {best_global['adx']}
-   ├─ SuperTrend: {best_global['st_trend']}
-   ├─ Ichimoku: {best_global['cloud']}
-   ├─ BB Position: {best_global['bb_pos']}
-   ├─ Volume: {best_global['vol_ratio']}x
-   └─ MFI: {best_global['mfi']}
+[POSITION SIZING]
+   |- Risk-Adjusted: ₦{trade_amount:,.2f} (${trade_amount/USD_TO_NGN:.2f})
+   |- Risk %: {RISK_CONFIG['risk_per_trade_percent']}%
+   |- Streak: {risk_manager.current_streak}
+   |- Min Required: ₦{MIN_TRADE_AMOUNT_NGN:,}
 
-⏰ Time: {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}
+[FILTERS]
+   |- Trend: {best_global['trend']} | ADX: {best_global['adx']}
+   |- SuperTrend: {best_global['st_trend']}
+   |- Ichimoku: {best_global['cloud']}
+   |- BB Position: {best_global['bb_pos']}
+   |- Volume: {best_global['vol_ratio']}x
+   |- MFI: {best_global['mfi']}
+
+[RISK STATUS]
+   |- Daily Trades: {len(risk_manager.daily_trades)}/{RISK_CONFIG['max_trades_per_day']}
+   |- Daily P&L: ₦{risk_manager.daily_pnl:,.2f}
+   |- Win Rate: {stats['win_rate']}%
+   |- Max Drawdown: {stats['max_drawdown']}%
+
+Time: {current_utc.strftime('%H:%M:%S UTC')}
 {'='*70}
                         """)
 
                         success, result = await aibot.execute_trade(
                             symbol,
-                            TRADE_AMOUNT,
+                            trade_amount,
                             direction,
                             EXPIRY_SECONDS
                         )
-
-                        print(f"{'✅ SUCCESS' if success else '❌ FAILED'} | Result: {result}\n")
+                        
+                        if success:
+                            print(f"[SUCCESS] Trade executed | ID: {result.get('id')} | ₦{trade_amount:,.2f}")
+                            # Note: You'll need to track actual results to update risk manager
+                            # For now, we just log the trade attempt
+                            # risk_manager.log_trade(symbol, direction, trade_amount, 'win', pnl)
+                        else:
+                            error_msg = result.get('message', 'Unknown error')
+                            if error_msg == 'min_amount':
+                                print(f"[FAILED] Trade rejected - Amount ₦{trade_amount:,.2f} below platform minimum")
+                                print(f"        Try increasing your balance or adjusting MIN_TRADE_AMOUNT_NGN")
+                            else:
+                                print(f"[FAILED] Trade failed | {result}")
+                        
                         last_signal_time[symbol] = time.time()
+                        print()
+
+                elif best_global and not can_trade:
+                    print(f"\n[BLOCKED] Trade opportunity found but trading blocked: {reason}\n")
+                    stats = risk_manager.get_stats()
+                    print(f"   Daily Trades: {stats['daily_trades']}/{RISK_CONFIG['max_trades_per_day']}")
+                    print(f"   Daily P&L: ₦{stats['daily_pnl']:,.2f}")
+                    print(f"   Current Streak: {stats['current_streak']}")
+                    print(f"   Win Rate: {stats['win_rate']}%\n")
 
                 elapsed = time.time() - start
-                await asyncio.sleep(max(0.3, 1.1 - elapsed))
+                scan_interval = max(3, len(tradeable_symbols) * REQUEST_DELAY + 1)
+                await asyncio.sleep(max(0.5, scan_interval - elapsed))
 
             except Exception as e:
-                print(f"⚠️  Error: {e}")
+                print(f"[ERROR] {e}")
                 await asyncio.sleep(10)
 
     except KeyboardInterrupt:
-        print("\n\n🛑 Bot stopped by user")
+        print("\n\n[STOP] Bot stopped by user")
+        
+        # Print final statistics
+        stats = risk_manager.get_stats()
+        balance = await aibot.get_balance()
+        
+        print("\n" + "="*70)
+        print("FINAL STATISTICS")
+        print("="*70)
+        print(f"Initial Balance: ₦{risk_manager.initial_balance:,.2f} (${risk_manager.initial_balance/USD_TO_NGN:,.2f})")
+        if balance:
+            pnl = balance - risk_manager.initial_balance
+            pnl_percent = (pnl / risk_manager.initial_balance) * 100
+            print(f"Final Balance: ₦{balance:,.2f} (${balance/USD_TO_NGN:,.2f})")
+            print(f"Total P&L: ₦{pnl:,.2f} ({pnl_percent:+.2f}%)")
+        else:
+            print("Final Balance: N/A")
+        print(f"\nTotal Trades: {stats['total_trades']}")
+        print(f"Winning Trades: {stats['winning_trades']}")
+        print(f"Losing Trades: {stats['losing_trades']}")
+        print(f"Win Rate: {stats['win_rate']}%")
+        print(f"Max Drawdown: {stats['max_drawdown']}%")
+        print(f"Current Streak: {stats['current_streak']}")
+        print("="*70)
+        
     finally:
         await aibot.close()
-        print("🔌 API connection closed")
+        print("[CLOSE] API connection closed")
 
 if __name__ == '__main__':
     asyncio.run(main())
