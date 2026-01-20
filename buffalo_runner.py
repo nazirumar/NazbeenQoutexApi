@@ -88,7 +88,8 @@ aibot = QuotexAPIClient(API_BASE_URL)
 # ================== CONFIG ==================
 SYMBOLS = [ 'USDINR_otc', "GBPNZD_otc"]
 TIMEFRAME = 60
-CANDLE_COUNT = 150
+MIN_CANDLES_REQUIRED = 150  # ← Adjust to match API capability (199)
+CANDLE_COUNT = 300 
 
 MIN_SCORE_TO_TRADE = 7.5
 SIGNAL_COOLDOWN = 300
