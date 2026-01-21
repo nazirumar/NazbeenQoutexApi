@@ -1,0 +1,28 @@
+{
+  "trades": [
+    {
+      "id": "41ba39e5-5319-4c04-950b-c21da1620f30",
+      "time": "2026-01-21 17:48:52",
+      "symbol": "AUDUSD",
+      "direction": "put",
+      "amount": 1500,
+      "pattern": "SELL P5",
+      "score": 7.7,
+      "result": "loss",
+      "pnl": -1500,
+      "balance_after": 17620.0
+    },
+    {
+      "id": "520f7fd6-b713-466f-9dee-c354efa5cd20",
+      "time": "2026-01-21 17:57:53",
+      "symbol": "GBPUSD",
+      "direction": "call",
+      "amount": 1500,
+      "pattern": "BUY P5",
+      "score": 9.1,
+      "result": "pending",
+      "pnl": 0,
+      "balance_after": 17620.0
+    }
+  ]
+}

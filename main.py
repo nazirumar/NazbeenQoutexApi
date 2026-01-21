@@ -372,6 +372,13 @@ class TradeResponse(BaseModel):
     message: Optional[str] = None
     timestamp: datetime
 
+class TradeResultResponse(BaseModel):
+    trade_id: str
+    status: str  # 'win', 'loss', 'open', 'unknown'
+    profit: float
+    result_data: Optional[Any] = None
+    timestamp: datetime
+
 class ErrorResponse(BaseModel):
     error: str
     detail: Optional[str] = None
@@ -553,6 +560,48 @@ async def place_trade(request: TradeRequest):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to execute trade: {str(e)}"
+        )
+
+# Trade result endpoint
+@app.get(
+    "/api/v1/trade/status/{trade_id}",
+    response_model=TradeResultResponse,
+    tags=["Trading"],
+    summary="Get trade status/result"
+)
+async def get_trade_status(trade_id: str):
+    """Check the status of a specific trade."""
+    async def _get_trade_status(client):
+        logger.info(f"Checking trade status: {trade_id}")
+        
+        # We'll use the get_result method from the stable API
+        if hasattr(client, 'get_result'):
+            result, data = await client.get_result(trade_id)
+            if result is not None:
+                profit = 0.0
+                if isinstance(data, dict):
+                    profit = float(data.get("profitAmount", 0))
+                
+                # Normalize result status
+                status_mapped = result.lower() # 'win' or 'loss'
+                return status_mapped, profit, data
+            
+        return "open", 0.0, None
+
+    try:
+        status_val, profit, data = await quotex_client.execute_with_retry(_get_trade_status)
+        return TradeResultResponse(
+            trade_id=trade_id,
+            status=status_val,
+            profit=profit,
+            result_data=data,
+            timestamp=datetime.utcnow()
+        )
+    except Exception as e:
+        logger.error(f"Trade status check error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to check trade status: {str(e)}"
         )
 
 # Root endpoint

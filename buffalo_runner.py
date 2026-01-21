@@ -7,11 +7,61 @@ Converted from IQOption to Quotex API
 import pandas as pd
 import asyncio
 import time
+import json
+import os
 import numpy as np
 import httpx
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, List
 from collections import deque
+
+from dashboard_integration import DashboardLogger
+import sys
+sys.stdout.reconfigure(encoding='utf-8')
+
+# Initialize dashboard logger
+dashboard = DashboardLogger()
+pending_trades = {}  # Track pending trades
+
+
+
+async def check_trade_results():
+    """Check and update pending trade results"""
+    for trade_id, trade_data in list(pending_trades.items()):
+        try:
+            # Use the status endpoint we implemented
+            data = await aibot.get_trade_status(trade_id)
+            
+            if data and data.get('status') in ['win', 'loss']:
+                result = data.get('status')
+                profit = data.get('profit', 0)
+                balance = await aibot.get_balance()
+                
+                # Calculate PnL if not provided by API appropriately
+                pnl = profit if result == 'win' else -trade_data['amount']
+                
+                # Update dashboard
+                dashboard.update_trade_result(trade_id, result, pnl, balance)
+                
+                # Update risk manager
+                risk_manager.log_trade(
+                    trade_data['symbol'],
+                    trade_data['direction'],
+                    trade_data['amount'],
+                    result,
+                    pnl
+                )
+                
+                # Update status
+                dashboard.update_status(current_streak=risk_manager.current_streak)
+                
+                # Remove from pending
+                del pending_trades[trade_id]
+                
+                color = "✅" if result == 'win' else "❌"
+                print(f"\n{color} [RESULT] {trade_id} ({trade_data['symbol']}) -> {result.upper()} (₦{pnl:,.2f})")
+        except Exception as e:
+            print(f"[ERROR] Checking result for {trade_id}: {e}")
 
 # ================== API CLIENT ==================
 class QuotexAPIClient:
@@ -84,6 +134,16 @@ class QuotexAPIClient:
         except Exception as e:
             print(f"[ERROR] Executing trade: {e}")
             return False, {"error": str(e)}
+
+    async def get_trade_status(self, trade_id: str) -> Optional[Dict]:
+        """Check the status/result of a specific trade"""
+        try:
+            response = await self.client.get(f"{self.base_url}/api/v1/trade/status/{trade_id}")
+            response.raise_for_status()
+            return response.json()
+        except Exception as e:
+            print(f"[ERROR] Getting trade status for {trade_id}: {e}")
+            return None
     
     async def close(self):
         """Close the HTTP client"""
@@ -115,7 +175,11 @@ class RiskManager:
         self.max_trades_per_day = config.get('max_trades_per_day', 20)
         self.max_consecutive_losses = config.get('max_consecutive_losses', 3)
         self.risk_per_trade_percent = config.get('risk_per_trade_percent', 2)
-        self.max_risk_per_day_percent = config.get('max_risk_per_day_percent', 10)
+        self.max_risk_per_day_percent = config.get('risk_per_trade_percent', 10)
+        
+        # Persistence
+        self.data_file = "bot_stats.json"
+        self.load_data()
         
     def update_balance(self, balance: float):
         """Update current balance"""
@@ -140,11 +204,54 @@ class RiskManager:
         if result == 'win':
             self.winning_trades += 1
             self.current_streak = max(0, self.current_streak) + 1
-        else:
+        elif result == 'loss':
             self.losing_trades += 1
             self.current_streak = min(0, self.current_streak) - 1
         
         self.daily_pnl += pnl
+        self.save_data()
+
+    def save_data(self):
+        """Save trading statistics to file"""
+        try:
+            data = {
+                'total_trades': self.total_trades,
+                'winning_trades': self.winning_trades,
+                'losing_trades': self.losing_trades,
+                'current_streak': self.current_streak,
+                'max_drawdown': self.max_drawdown,
+                'last_reset': datetime.now(timezone.utc).date().isoformat()
+            }
+            with open(self.data_file, 'w') as f:
+                json.dump(data, f)
+        except Exception as e:
+            print(f"[ERROR] Saving risk data: {e}")
+
+    def load_data(self):
+        """Load trading statistics from file"""
+        if not os.path.exists(self.data_file):
+            return
+
+        try:
+            with open(self.data_file, 'r') as f:
+                data = json.load(f)
+            
+            # Reset if it's a new day (optional, but good for daily stats)
+            last_reset = data.get('last_reset')
+            today = datetime.now(timezone.utc).date().isoformat()
+            
+            self.total_trades = data.get('total_trades', 0)
+            self.winning_trades = data.get('winning_trades', 0)
+            self.losing_trades = data.get('losing_trades', 0)
+            self.current_streak = data.get('current_streak', 0)
+            self.max_drawdown = data.get('max_drawdown', 0)
+            
+            if last_reset != today:
+                print(f"[INFO] New day detected ({today}). Resetting daily stats.")
+                self.reset_daily_stats()
+            
+        except Exception as e:
+            print(f"[ERROR] Loading risk data: {e}")
     
     def can_trade(self) -> tuple[bool, str]:
         """Check if trading is allowed based on risk rules"""
@@ -227,7 +334,7 @@ class MarketSession:
         'SYDNEY': {'start': 22, 'end': 7, 'pairs': ['AUDUSD', 'NZDUSD', 'AUDNZD']},
         'TOKYO': {'start': 0, 'end': 9, 'pairs': ['USDJPY', 'EURJPY', 'GBPJPY', 'AUDJPY']},
         'LONDON': {'start': 8, 'end': 17, 'pairs': ['EURUSD', 'GBPUSD', 'EURGBP', 'EURJPY']},
-        'NEW_YORK': {'start': 13, 'end': 20, 'pairs': ['EURUSD', 'GBPUSD', 'USDCAD', 'USDJPY']}
+        'NEW_YORK': {'start': 13, 'end': 22, 'pairs': ['EURUSD', 'GBPUSD', 'USDCAD', 'USDJPY']}
     }
     
     @staticmethod
@@ -280,15 +387,15 @@ class MarketSession:
         current_utc = datetime.now(timezone.utc)
         utc_hour = current_utc.hour
         
-        # Always include OTC pairs
-        best_pairs = list(MarketSession.OTC_PAIRS)
-        
-        # Add session-specific pairs
         session = MarketSession.get_active_session(utc_hour)
-        if session:
-            best_pairs.extend(MarketSession.SESSIONS[session]['pairs'])
         
-        return best_pairs
+        # If a trading session is active, prioritize real market pairs
+        if session:
+            session_pairs = MarketSession.SESSIONS[session]['pairs']
+            return session_pairs
+        else:
+            # No session active, use OTC pairs (24/7)
+            return list(MarketSession.OTC_PAIRS)
 
 # ================== CONFIG ==================
 API_BASE_URL = "http://127.0.0.1:8000"
@@ -334,16 +441,17 @@ RISK_CONFIG = {
 }
 
 CANDLE_COUNT = 200
-MIN_SCORE_TO_TRADE = 1.5
+MIN_SCORE_TO_TRADE = 8.5
 SIGNAL_COOLDOWN = 300
 EXPIRY_SECONDS = 60
-MIN_INDICATORS_PASS = 1
+MIN_INDICATORS_PASS = 4
 MAX_CONCURRENT_REQUESTS = 2
 REQUEST_DELAY = 0.5
 
 PATTERN_STRENGTH = {
     5: 2.3
 }
+
 
 last_signal_time = {}
 last_analyzed = {}
@@ -590,7 +698,7 @@ def get_indicators(close, high, low):
     }
 
 
-# ================== PATTERN (P5 ONLY) ==================
+# ================== PATTERN (P5 + 3 NEW SURESHOT PATTERNS) ==================
 def p5(c, col, h, l, o, k, d):
     """Stack continuation after pullback - The strongest trend-following pattern"""
     if len(col) < 7: return None
@@ -602,7 +710,329 @@ def p5(c, col, h, l, o, k, d):
         return "SELL P5", 5.3
     return None
 
-pattern_checks = [p5]
+
+def bullish_engulfing(c, col, h, l, o, k, d):
+    """
+    Bullish Engulfing - Strong reversal pattern
+    Psychology: Bears in control, then bulls overwhelm and engulf previous candle
+    Requirements:
+    - Downtrend (previous 3-5 candles mostly red)
+    - Small red candle followed by large green candle
+    - Green candle body completely engulfs red candle body
+    - Shows strong buying pressure and trend reversal
+    """
+    if len(col) < 6: return None
+    
+    # Check for downtrend (at least 3 of last 5 candles are red)
+    recent_reds = np.sum(col[-6:-1] == 'red')
+    if recent_reds < 3:
+        return None
+    
+    # Current candle must be green, previous must be red
+    if col[-1] != 'green' or col[-2] != 'red':
+        return None
+    
+    # Calculate candle bodies
+    prev_body = abs(c[-2] - o[-2])
+    curr_body = abs(c[-1] - o[-1])
+    
+    # Current green body must be larger (at least 1.5x)
+    if curr_body < prev_body * 1.5:
+        return None
+    
+    # Green candle must engulf red candle completely
+    if o[-1] <= min(o[-2], c[-2]) and c[-1] >= max(o[-2], c[-2]):
+        # Check for volume increase (using high-low as proxy)
+        prev_range = h[-2] - l[-2]
+        curr_range = h[-1] - l[-1]
+        
+        # Strong engulfing with increased volume
+        if curr_range > prev_range * 1.2:
+            # Check if RSI is oversold (additional confirmation)
+            if k < 30 or d < 30:
+                return "BUY ENGULFING", 6.8  # High confidence
+            return "BUY ENGULFING", 5.5
+    
+    return None
+
+
+def bearish_engulfing(c, col, h, l, o, k, d):
+    """
+    Bearish Engulfing - Strong reversal pattern
+    Psychology: Bulls in control, then bears overwhelm and engulf previous candle
+    Requirements:
+    - Uptrend (previous 3-5 candles mostly green)
+    - Small green candle followed by large red candle
+    - Red candle body completely engulfs green candle body
+    - Shows strong selling pressure and trend reversal
+    """
+    if len(col) < 6: return None
+    
+    # Check for uptrend (at least 3 of last 5 candles are green)
+    recent_greens = np.sum(col[-6:-1] == 'green')
+    if recent_greens < 3:
+        return None
+    
+    # Current candle must be red, previous must be green
+    if col[-1] != 'red' or col[-2] != 'green':
+        return None
+    
+    # Calculate candle bodies
+    prev_body = abs(c[-2] - o[-2])
+    curr_body = abs(c[-1] - o[-1])
+    
+    # Current red body must be larger (at least 1.5x)
+    if curr_body < prev_body * 1.5:
+        return None
+    
+    # Red candle must engulf green candle completely
+    if o[-1] >= max(o[-2], c[-2]) and c[-1] <= min(o[-2], c[-2]):
+        # Check for volume increase
+        prev_range = h[-2] - l[-2]
+        curr_range = h[-1] - l[-1]
+        
+        # Strong engulfing with increased volume
+        if curr_range > prev_range * 1.2:
+            # Check if RSI is overbought (additional confirmation)
+            if k > 70 or d > 70:
+                return "SELL ENGULFING", 6.8  # High confidence
+            return "SELL ENGULFING", 5.5
+    
+    return None
+
+
+def morning_star(c, col, h, l, o, k, d):
+    """
+    Morning Star - Powerful 3-candle bullish reversal
+    Psychology: Downtrend exhaustion, indecision, then strong reversal
+    Requirements:
+    - Candle 1: Large red candle (strong selling)
+    - Candle 2: Small-body candle (indecision, can be any color)
+    - Candle 3: Large green candle closing above midpoint of candle 1
+    - Shows sellers exhausted, buyers taking control
+    """
+    if len(col) < 8: return None
+    
+    # Must be in downtrend
+    recent_reds = np.sum(col[-8:-3] == 'red')
+    if recent_reds < 3:
+        return None
+    
+    # Candle 1 (3 candles ago): Large red candle
+    c1_body = abs(c[-3] - o[-3])
+    c1_range = h[-3] - l[-3]
+    if col[-3] != 'red' or c1_body < c1_range * 0.6:  # Body must be at least 60% of range
+        return None
+    
+    # Candle 2 (2 candles ago): Small body (indecision)
+    c2_body = abs(c[-2] - o[-2])
+    c2_range = h[-2] - l[-2]
+    if c2_body > c1_body * 0.4:  # Small body (less than 40% of first candle)
+        return None
+    
+    # Candle 2 should gap down or have lower close
+    if min(c[-2], o[-2]) > c[-3]:
+        return None
+    
+    # Candle 3 (current): Large green candle
+    c3_body = abs(c[-1] - o[-1])
+    c3_range = h[-1] - l[-1]
+    if col[-1] != 'green' or c3_body < c3_range * 0.6:
+        return None
+    
+    # Candle 3 must close above midpoint of candle 1
+    c1_midpoint = (o[-3] + c[-3]) / 2
+    if c[-1] > c1_midpoint:
+        # Check for strong reversal (current close above candle 2 high)
+        if c[-1] > h[-2]:
+            # Additional confirmation: Stochastic showing oversold turning up
+            if k < 30 and k > d:  # K crossing above D in oversold
+                return "BUY MORNING_STAR", 7.2  # Very high confidence
+            return "BUY MORNING_STAR", 6.0
+    
+    return None
+
+
+def evening_star(c, col, h, l, o, k, d):
+    """
+    Evening Star - Powerful 3-candle bearish reversal
+    Psychology: Uptrend exhaustion, indecision, then strong reversal
+    Requirements:
+    - Candle 1: Large green candle (strong buying)
+    - Candle 2: Small-body candle (indecision, can be any color)
+    - Candle 3: Large red candle closing below midpoint of candle 1
+    - Shows buyers exhausted, sellers taking control
+    """
+    if len(col) < 8: return None
+    
+    # Must be in uptrend
+    recent_greens = np.sum(col[-8:-3] == 'green')
+    if recent_greens < 3:
+        return None
+    
+    # Candle 1 (3 candles ago): Large green candle
+    c1_body = abs(c[-3] - o[-3])
+    c1_range = h[-3] - l[-3]
+    if col[-3] != 'green' or c1_body < c1_range * 0.6:
+        return None
+    
+    # Candle 2 (2 candles ago): Small body (indecision)
+    c2_body = abs(c[-2] - o[-2])
+    c2_range = h[-2] - l[-2]
+    if c2_body > c1_body * 0.4:
+        return None
+    
+    # Candle 2 should gap up or have higher close
+    if max(c[-2], o[-2]) < c[-3]:
+        return None
+    
+    # Candle 3 (current): Large red candle
+    c3_body = abs(c[-1] - o[-1])
+    c3_range = h[-1] - l[-1]
+    if col[-1] != 'red' or c3_body < c3_range * 0.6:
+        return None
+    
+    # Candle 3 must close below midpoint of candle 1
+    c1_midpoint = (o[-3] + c[-3]) / 2
+    if c[-1] < c1_midpoint:
+        # Check for strong reversal (current close below candle 2 low)
+        if c[-1] < l[-2]:
+            # Additional confirmation: Stochastic showing overbought turning down
+            if k > 70 and k < d:  # K crossing below D in overbought
+                return "SELL EVENING_STAR", 7.2  # Very high confidence
+            return "SELL EVENING_STAR", 6.0
+    
+    return None
+
+
+def three_white_soldiers(c, col, h, l, o, k, d):
+    """
+    Three White Soldiers - Very strong bullish continuation/reversal
+    Psychology: Three consecutive strong green candles showing sustained buying
+    Requirements:
+    - Three consecutive green candles
+    - Each candle closes near its high (strong conviction)
+    - Each candle opens within previous candle's body
+    - Progressive higher closes
+    - Shows strong, sustained buying pressure
+    """
+    if len(col) < 6: return None
+    
+    # Last 3 candles must all be green
+    if not all(col[-3:] == 'green'):
+        return None
+    
+    # Check each candle for quality
+    for i in range(-3, 0):
+        body = abs(c[i] - o[i])
+        candle_range = h[i] - l[i]
+        upper_wick = h[i] - max(o[i], c[i])
+        
+        # Strong body (at least 60% of range)
+        if body < candle_range * 0.6:
+            return None
+        
+        # Small upper wick (closes near high, shows conviction)
+        if upper_wick > body * 0.3:
+            return None
+        
+        # Each candle opens within previous body (if not first)
+        if i > -3:
+            prev_open = o[i-1]
+            prev_close = c[i-1]
+            if o[i] < min(prev_open, prev_close) or o[i] > max(prev_open, prev_close):
+                return None
+    
+    # Progressive higher closes
+    if not (c[-3] < c[-2] < c[-1]):
+        return None
+    
+    # Check for consistent size (no tiny candles)
+    bodies = [abs(c[i] - o[i]) for i in range(-3, 0)]
+    avg_body = np.mean(bodies)
+    if min(bodies) < avg_body * 0.6:  # No candle should be too small
+        return None
+    
+    # Additional confirmation: Check if breaking out of consolidation
+    prev_high = max(h[-10:-3])
+    if c[-1] > prev_high:
+        # Breaking resistance with strong momentum
+        if k > 50:  # Stochastic showing momentum
+            return "BUY THREE_SOLDIERS", 7.5  # Very high confidence
+        return "BUY THREE_SOLDIERS", 6.5
+    
+    return "BUY THREE_SOLDIERS", 5.8
+
+
+def three_black_crows(c, col, h, l, o, k, d):
+    """
+    Three Black Crows - Very strong bearish continuation/reversal
+    Psychology: Three consecutive strong red candles showing sustained selling
+    Requirements:
+    - Three consecutive red candles
+    - Each candle closes near its low (strong conviction)
+    - Each candle opens within previous candle's body
+    - Progressive lower closes
+    - Shows strong, sustained selling pressure
+    """
+    if len(col) < 6: return None
+    
+    # Last 3 candles must all be red
+    if not all(col[-3:] == 'red'):
+        return None
+    
+    # Check each candle for quality
+    for i in range(-3, 0):
+        body = abs(c[i] - o[i])
+        candle_range = h[i] - l[i]
+        lower_wick = min(o[i], c[i]) - l[i]
+        
+        # Strong body (at least 60% of range)
+        if body < candle_range * 0.6:
+            return None
+        
+        # Small lower wick (closes near low, shows conviction)
+        if lower_wick > body * 0.3:
+            return None
+        
+        # Each candle opens within previous body (if not first)
+        if i > -3:
+            prev_open = o[i-1]
+            prev_close = c[i-1]
+            if o[i] < min(prev_open, prev_close) or o[i] > max(prev_open, prev_close):
+                return None
+    
+    # Progressive lower closes
+    if not (c[-3] > c[-2] > c[-1]):
+        return None
+    
+    # Check for consistent size
+    bodies = [abs(c[i] - o[i]) for i in range(-3, 0)]
+    avg_body = np.mean(bodies)
+    if min(bodies) < avg_body * 0.6:
+        return None
+    
+    # Additional confirmation: Check if breaking down from consolidation
+    prev_low = min(l[-10:-3])
+    if c[-1] < prev_low:
+        # Breaking support with strong momentum
+        if k < 50:  # Stochastic showing momentum
+            return "SELL THREE_CROWS", 7.5  # Very high confidence
+        return "SELL THREE_CROWS", 6.5
+    
+    return "SELL THREE_CROWS", 5.8
+
+
+# All pattern checks including new ones
+pattern_checks = [
+    p5,                      # Original P5 pattern
+    bullish_engulfing,       # NEW: Strong bullish reversal
+    bearish_engulfing,       # NEW: Strong bearish reversal
+    morning_star,            # NEW: Very strong bullish reversal
+    evening_star,            # NEW: Very strong bearish reversal
+    three_white_soldiers,    # NEW: Very strong bullish continuation
+    three_black_crows        # NEW: Very strong bearish continuation
+]
 
 
 # ================== CANDLE FETCH ==================
@@ -738,39 +1168,85 @@ async def main():
     print("=" * 70)
     
     # Filter to only active symbols for initial trading
-    active_symbols = [s for s in working_symbols if MarketSession.is_pair_active(s)[0]]
+    current_session = MarketSession.get_active_session(datetime.now(timezone.utc).hour)
+    
+    if current_session:
+        # Trading session is active - use ONLY real market pairs
+        active_symbols = [s for s in working_symbols if not MarketSession.is_otc_pair(s) and MarketSession.is_pair_active(s)[0]]
+        print(f"\n[MODE] REAL MARKET - Session {current_session} is active")
+        print(f"       Using {len(active_symbols)} real market pairs (OTC pairs disabled)")
+    else:
+        # No session active - use ONLY OTC pairs
+        active_symbols = [s for s in working_symbols if MarketSession.is_otc_pair(s)]
+        print(f"\n[MODE] OTC ONLY - No trading session active")
+        print(f"       Using {len(active_symbols)} OTC pairs (24/7)")
+    
     all_working_symbols = list(working_symbols)  # Keep all for session checking
     
     if not active_symbols:
-        print("\n[WARNING] No pairs currently active!")
-        print("   Waiting for market sessions to open or using OTC pairs only...")
-        # If no active symbols, use all working symbols and filter later
+        print("\n[WARNING] No pairs available in current mode!")
+        print("   Will switch modes when session changes...")
         active_symbols = list(working_symbols)
     
-    print(f"\n[ACTIVE] Currently trading {len(active_symbols)} pairs")
+    print(f"\n[ACTIVE] Currently trading: {', '.join(sorted(active_symbols)[:5])}{'...' if len(active_symbols) > 5 else ''}")
     print("=" * 70)
     print("\n[START] Starting trading bot...\n")
 
     scan_count = 0
     last_daily_reset = datetime.now(timezone.utc).date()
     last_session_check = datetime.now(timezone.utc).hour
+    current_mode = "REAL" if current_session else "OTC"
 
+    dashboard.update_status(
+        running=True,
+        mode=current_mode,
+        active_pairs=len(active_symbols),
+        current_streak=0
+    )
     try:
         while True:
             try:
+                # Check pending trade results at the start of each scan
+                await check_trade_results()
+                
                 start = time.time()
                 current_utc = datetime.now(timezone.utc)
                 current_hour = current_utc.hour
                 
-                # Check if we need to update active symbols (when session changes)
+                # Check if we need to switch between REAL and OTC mode
                 if current_hour != last_session_check:
                     last_session_check = current_hour
-                    # Refresh active symbols list based on new session
-                    new_active = [s for s in all_working_symbols if MarketSession.is_pair_active(s)[0]]
-                    if set(new_active) != set(active_symbols):
-                        active_symbols = new_active
-                        current_session = MarketSession.get_active_session(current_hour)
-                        print(f"\n[SESSION CHANGE] Now trading {len(active_symbols)} pairs | Session: {current_session}\n")
+                    new_session = MarketSession.get_active_session(current_hour)
+                    
+                    # Determine new mode
+                    new_mode = "REAL" if new_session else "OTC"
+                    
+                    if new_mode != current_mode:
+                        current_mode = new_mode
+                        
+                        if new_mode == "REAL":
+                            # Switch to real market pairs
+                            active_symbols = [s for s in all_working_symbols 
+                                            if not MarketSession.is_otc_pair(s) and MarketSession.is_pair_active(s)[0]]
+                            print(f"\n{'='*70}")
+                            print(f"[MODE SWITCH] REAL MARKET - {new_session} session opened")
+                            print(f"              Switching to {len(active_symbols)} real market pairs")
+                            print(f"              OTC pairs disabled during session")
+                            print(f"{'='*70}\n")
+                        else:
+                            # Switch to OTC pairs
+                            active_symbols = [s for s in all_working_symbols if MarketSession.is_otc_pair(s)]
+                            print(f"\n{'='*70}")
+                            print(f"[MODE SWITCH] OTC ONLY - Trading session closed")
+                            print(f"              Switching to {len(active_symbols)} OTC pairs (24/7)")
+                            print(f"              Real market pairs disabled")
+                            print(f"{'='*70}\n")
+                    elif new_mode == "REAL":
+                        # Still in real market mode, but session might have changed
+                        active_symbols = [s for s in all_working_symbols 
+                                        if not MarketSession.is_otc_pair(s) and MarketSession.is_pair_active(s)[0]]
+                        if new_session:
+                            print(f"\n[SESSION UPDATE] Now in {new_session} session | Trading {len(active_symbols)} pairs\n")
                 
                 # Reset daily stats at midnight UTC
                 if current_utc.date() != last_daily_reset:
@@ -784,12 +1260,19 @@ async def main():
                 best_global = None
                 scan_count += 1
 
-                # Only scan active pairs
-                tradeable_symbols = [s for s in active_symbols if MarketSession.is_pair_active(s)[0]]
+                # Use current active symbols (either REAL or OTC, never both)
+                tradeable_symbols = active_symbols
                 
                 if not tradeable_symbols:
                     if scan_count % 5 == 0:
-                        print(f"[WAITING] No pairs active in current session. Next check in 60s...")
+                        # Add dashboard update
+                        dashboard.update_status(
+                            running=True,
+                            mode=current_mode,
+                            active_pairs=len(tradeable_symbols),
+                            current_streak=risk_manager.current_streak
+                        )
+                        print(f"[WAITING] No pairs available. Checking for session changes...")
                     await asyncio.sleep(60)
                     continue
 
@@ -939,17 +1422,14 @@ async def main():
                     
                     stats = risk_manager.get_stats()
                     session = MarketSession.get_active_session(current_utc.hour)
-                    session_str = session if session else "NO SESSION"
                     
-                    # Only show OTC pairs or active session pairs count
-                    otc_count = sum(1 for s in tradeable_symbols if MarketSession.is_otc_pair(s))
-                    session_count = len(tradeable_symbols) - otc_count
+                    # Display current mode
+                    if current_mode == "REAL":
+                        mode_info = f"REAL MARKET ({session})"
+                    else:
+                        mode_info = "OTC (24/7)"
                     
-                    pair_info = f"OTC: {otc_count}"
-                    if session_count > 0:
-                        pair_info += f" | {session_str}: {session_count}"
-                    
-                    print(f"[SCAN] #{scan_count} | {pair_info} | "
+                    print(f"[SCAN] #{scan_count} | Mode: {mode_info} | Pairs: {len(tradeable_symbols)} | "
                           f"Bal: ₦{balance:,.2f} | "
                           f"W/L: {stats['winning_trades']}/{stats['losing_trades']} | "
                           f"WR: {stats['win_rate']}% | {current_time}")
@@ -958,9 +1438,14 @@ async def main():
                 if best_global and can_trade:
                     symbol = best_global['symbol']
                     
+                    # Double-check the symbol is in our active list
+                    if symbol not in tradeable_symbols:
+                        print(f"[SKIP] {symbol} - Not in current trading mode")
+                        continue
+                    
                     # Check session one more time
                     is_active, session = MarketSession.is_pair_active(symbol)
-                    if not is_active:
+                    if not is_active and not MarketSession.is_otc_pair(symbol):
                         print(f"[SKIP] {symbol} - Market closed")
                         continue
                     
@@ -974,12 +1459,15 @@ async def main():
                         if trade_amount < MIN_TRADE_AMOUNT_NGN:
                             print(f"[WARNING] Calculated amount ₦{trade_amount:,.2f} below minimum ₦{MIN_TRADE_AMOUNT_NGN:,}")
                             trade_amount = MIN_TRADE_AMOUNT_NGN
+                        
+                        # Determine pair type for display
+                        pair_type = "OTC (24/7)" if MarketSession.is_otc_pair(symbol) else f"REAL ({session})"
 
                         print(f"""
 {'='*70}
 [SIGNAL] TRADE OPPORTUNITY FOUND
 {'='*70}
-Symbol: {symbol} | Session: {session}
+Symbol: {symbol} | Type: {pair_type}
 Direction: {direction.upper()}
 Score: {best_global['score']}/10.0
 Pattern: {best_global['signal']}
@@ -1017,10 +1505,25 @@ Time: {current_utc.strftime('%H:%M:%S UTC')}
                         )
                         
                         if success:
-                            print(f"[SUCCESS] Trade executed | ID: {result.get('id')} | ₦{trade_amount:,.2f}")
-                            # Note: You'll need to track actual results to update risk manager
-                            # For now, we just log the trade attempt
-                            # risk_manager.log_trade(symbol, direction, trade_amount, 'win', pnl)
+                            trade_id = result.get('id')
+                            print(f"[SUCCESS] Trade executed | ID: {trade_id} | ₦{trade_amount:,.2f}")
+                            
+                            # Note: Trade monitoring is handled by check_trade_results()
+                            # which runs periodically in the main loop.
+                            trade_data = {
+                                    'id': trade_id,
+                                    'time': current_utc.strftime('%Y-%m-%d %H:%M:%S'),
+                                    'symbol': symbol,
+                                    'direction': direction,
+                                    'amount': trade_amount,
+                                    'pattern': best_global['signal'],
+                                    'score': best_global['score'],
+                                    'result': 'pending',
+                                    'pnl': 0,
+                                    'balance_after': balance
+                                }
+                            dashboard.log_trade(trade_data)
+                            pending_trades[trade_id] = trade_data
                         else:
                             error_msg = result.get('message', 'Unknown error')
                             if error_msg == 'min_amount':
