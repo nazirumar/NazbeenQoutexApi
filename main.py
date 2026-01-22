@@ -50,11 +50,12 @@ if sys.platform == 'win32':
         pass
 
 # Configuration
+# Replace your Config class with this cleaner version
+
 class Config:
     EMAIL = os.getenv("EMAIL")
     PASSWORD = os.getenv("PASSWORD")
     LANG = os.getenv("LANG", "en")
-    PORT = int(os.getenv("PORT", "8000"))  # Add this for Render
     BALANCE_TIMEOUT = int(os.getenv("BALANCE_TIMEOUT", "10"))
     BALANCE_RETRY_INTERVAL = float(os.getenv("BALANCE_RETRY_INTERVAL", "0.3"))
     
@@ -68,7 +69,6 @@ class Config:
     def validate(cls):
         if not cls.EMAIL or not cls.PASSWORD:
             raise ValueError("EMAIL and PASSWORD must be set in environment variables")
-
 Config.validate()
 
 # Network utility
@@ -621,8 +621,13 @@ async def root():
 if __name__ == "__main__":
     import uvicorn
     
-    # Get port from environment variable (Render provides this)
-    port = int(os.getenv("PORT", 8000))
+    # Get port from environment variable with safe parsing
+    port_env = os.getenv("PORT", "8000").strip()
+    try:
+        port = int(port_env)
+    except (ValueError, AttributeError):
+        logger.warning(f"Invalid PORT '{port_env}', using default 8000")
+        port = 8000
     
     logger.info(f"Starting server on port {port}")
     
