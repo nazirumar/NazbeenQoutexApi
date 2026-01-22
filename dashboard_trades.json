@@ -1,28 +1,100 @@
 {
   "trades": [
     {
-      "id": "41ba39e5-5319-4c04-950b-c21da1620f30",
-      "time": "2026-01-21 17:48:52",
-      "symbol": "AUDUSD",
+      "id": "3343aee3-8c26-48ce-a4d3-449c29155889",
+      "time": "2026-01-22 08:29:49",
+      "symbol": "USDCHF",
       "direction": "put",
       "amount": 1500,
       "pattern": "SELL P5",
-      "score": 7.7,
-      "result": "loss",
-      "pnl": -1500,
-      "balance_after": 17620.0
+      "score": 8.9,
+      "result": "win",
+      "pnl": 810.0,
+      "balance_after": 19930.0
     },
     {
-      "id": "520f7fd6-b713-466f-9dee-c354efa5cd20",
-      "time": "2026-01-21 17:57:53",
+      "id": "12a1426a-9dd4-4f7f-bfb3-7a2a4ea606e1",
+      "time": "2026-01-22 08:34:43",
+      "symbol": "USDCAD",
+      "direction": "call",
+      "amount": 1500,
+      "pattern": "BUY P5",
+      "score": 8.7,
+      "result": "loss",
+      "pnl": -1500,
+      "balance_after": 19930.0
+    },
+    {
+      "id": "4cdb9631-b1c7-49e3-8d34-7fc8e4f65627",
+      "time": "2026-01-22 08:35:48",
       "symbol": "GBPUSD",
+      "direction": "put",
+      "amount": 1500,
+      "pattern": "SELL P5",
+      "score": 8.9,
+      "result": "win",
+      "pnl": 1140.0,
+      "balance_after": 21070.0
+    },
+    {
+      "id": "8b8759b2-319a-4b02-8fb1-2e9ecf6900a9",
+      "time": "2026-01-22 08:37:54",
+      "symbol": "USDJPY",
       "direction": "call",
       "amount": 1500,
       "pattern": "BUY P5",
       "score": 9.1,
-      "result": "pending",
-      "pnl": 0,
-      "balance_after": 17620.0
+      "result": "loss",
+      "pnl": -1500,
+      "balance_after": 19570.0
+    },
+    {
+      "id": "0a2943c4-5c4c-48bd-9506-9c19234e1032",
+      "time": "2026-01-22 14:35:50",
+      "symbol": "USDCHF",
+      "direction": "put",
+      "amount": 1500,
+      "pattern": "SELL P5",
+      "score": 8.9,
+      "result": "loss",
+      "pnl": -1500,
+      "balance_after": 18070.0
+    },
+    {
+      "id": "e388e39d-bfba-49cb-890c-cf128e7e7052",
+      "time": "2026-01-22 17:38:46",
+      "symbol": "GBPUSD",
+      "direction": "call",
+      "amount": 1500,
+      "pattern": "BUY P5",
+      "score": 8.9,
+      "result": "win",
+      "pnl": 1200.0,
+      "balance_after": 17770.0
+    },
+    {
+      "id": "60003023-0c7d-488d-a9c0-d172b922528f",
+      "time": "2026-01-22 17:42:44",
+      "symbol": "EURUSD",
+      "direction": "call",
+      "amount": 1500,
+      "pattern": "BUY P5",
+      "score": 8.9,
+      "result": "loss",
+      "pnl": -1500,
+      "balance_after": 16270.0
+    },
+    {
+      "id": "8ac76706-0db4-4965-a4c7-5faf22d18a97",
+      "time": "2026-01-22 18:20:47",
+      "symbol": "GBPUSD",
+      "direction": "call",
+      "amount": 1500,
+      "pattern": "BUY P5",
+      "score": 8.9,
+      "result": "loss",
+      "pnl": -1500,
+      "balance_after": 14770.0
     }
   ]
 }
