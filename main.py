@@ -3,6 +3,7 @@ import asyncio
 import logging
 import json
 import socket
+import base64
 from contextlib import asynccontextmanager
 from typing import Optional, Any, Dict, Union
 from datetime import datetime
@@ -19,31 +20,20 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
-# Add this after load_dotenv()
+# Load session from environment variable if available
 if os.getenv("SESSION_DATA"):
     try:
-        import base64
         session_b64 = os.getenv("SESSION_DATA")
         session_json = base64.b64decode(session_b64).decode('utf-8')
         session_data = json.loads(session_json)
         
         with open("session.json", "w") as f:
             json.dump(session_data, f)
-        logger.info("✓ Session loaded from SESSION_DATA environment variable")
-    except Exception as e:
-        logger.error(f"Failed to load session from environment: {e}")
-
-# Load session from environment variable if available
-if os.getenv("SESSION_DATA"):
-    try:
-        session_data = json.loads(os.getenv("SESSION_DATA"))
-        with open("session.json", "w") as f:
-            json.dump(session_data, f)
-        logging.info("Session loaded from environment variable")
+        logging.info("✓ Session loaded from SESSION_DATA environment variable")
     except Exception as e:
         logging.error(f"Failed to load session from environment: {e}")
 
-# Configure logging with UTF-8 encoding for Windows
+# Configure logging with UTF-8 encoding
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -64,8 +54,6 @@ if sys.platform == 'win32':
         pass
 
 # Configuration
-# Replace your Config class with this cleaner version
-
 class Config:
     EMAIL = os.getenv("EMAIL")
     PASSWORD = os.getenv("PASSWORD")
@@ -75,7 +63,7 @@ class Config:
     
     # Auto-reconnect settings
     RECONNECT_DELAY = 5
-    MAX_RECONNECT_ATTEMPTS = 999999
+    MAX_RECONNECT_ATTEMPTS = 3
     KEEP_ALIVE_INTERVAL = 30
     NETWORK_CHECK_INTERVAL = 10
 
@@ -83,13 +71,13 @@ class Config:
     def validate(cls):
         if not cls.EMAIL or not cls.PASSWORD:
             raise ValueError("EMAIL and PASSWORD must be set in environment variables")
+
 Config.validate()
 
 # Network utility
 def check_internet_connection():
     """Check if internet connection is available."""
     try:
-        # Try to connect to Google DNS
         socket.create_connection(("8.8.8.8", 53), timeout=3)
         return True
     except OSError:
@@ -122,9 +110,8 @@ class QuotexClient:
     async def _connect(self):
         """Internal connection method with retry logic and session support."""
         attempt = 0
-        max_attempts = 3
         
-        while not self._is_shutting_down and attempt < max_attempts:
+        while not self._is_shutting_down and attempt < Config.MAX_RECONNECT_ATTEMPTS:
             attempt += 1
             try:
                 # Check internet connection first
@@ -133,7 +120,7 @@ class QuotexClient:
                     await asyncio.sleep(Config.NETWORK_CHECK_INTERVAL)
                     continue
 
-                logger.info(f"[RECONNECT] Connecting to Quotex (attempt {attempt}/{max_attempts})")
+                logger.info(f"[RECONNECT] Connecting to Quotex (attempt {attempt}/{Config.MAX_RECONNECT_ATTEMPTS})")
                 self._last_connection_attempt = datetime.utcnow()
                 
                 # Check if we have session data to restore
@@ -145,40 +132,43 @@ class QuotexClient:
                 has_session = os.path.exists(session_file)
                 
                 if has_session:
-                    logger.info("Found session.json - attempting session restore...")
+                    logger.info(f"Found session file at: {session_file}")
                     try:
                         with open(session_file, "r") as f:
                             session_data = json.load(f)
                         
-                        # Create client with session data
+                        # Create client with basic config
                         self._client = Quotex(
                             email=Config.EMAIL,
                             password=Config.PASSWORD,
                             lang=Config.LANG
                         )
                         
-                        # Restore session attributes
+                        # Restore session attributes from nested structure
+                        restored_items = []
                         if "session_data" in session_data and isinstance(session_data["session_data"], dict):
                             inner_session = session_data["session_data"]
                             
                             # Set cookies if available
-                            if "cookies" in inner_session:
+                            if "cookies" in inner_session and inner_session["cookies"]:
                                 self._client.cookies = inner_session["cookies"]
-                                logger.info("✓ Restored cookies")
+                                restored_items.append("cookies")
                             
                             # Set token if available
-                            if "token" in inner_session:
+                            if "token" in inner_session and inner_session["token"]:
                                 self._client.token = inner_session["token"]
-                                logger.info("✓ Restored token")
+                                restored_items.append("token")
                             
                             # Set user agent if available
-                            if "user_agent" in inner_session:
+                            if "user_agent" in inner_session and inner_session["user_agent"]:
                                 self._client.user_agent = inner_session["user_agent"]
-                                logger.info("✓ Restored user agent")
+                                restored_items.append("user_agent")
                         
-                        # Mark as connected without browser automation
+                        if restored_items:
+                            logger.info(f"✓ Restored: {', '.join(restored_items)}")
+                        
+                        # Mark as connected and verify
                         self._is_connected = True
-                        logger.info("[SUCCESS] Session restored successfully!")
                         
                         # Verify the session works
                         try:
@@ -195,18 +185,27 @@ class QuotexClient:
                                 if self._network_monitor_task is None or self._network_monitor_task.done():
                                     self._network_monitor_task = asyncio.create_task(self._monitor_network())
                                 
+                                logger.info("[SUCCESS] Quotex client connected via session!")
                                 return
                             else:
                                 logger.warning("Session verification failed - session may be expired")
-                                # Delete expired session and try browser login
-                                os.remove(session_file)
+                                self._is_connected = False
+                                # Try to remove expired session file
+                                try:
+                                    if session_file == "session.json":
+                                        os.remove(session_file)
+                                        logger.info("Removed expired session file")
+                                except:
+                                    pass
                                 has_session = False
                                 
                         except Exception as e:
                             logger.warning(f"Session verification error: {e}")
-                            # Session is expired or invalid, remove it
+                            self._is_connected = False
+                            # Session is expired or invalid
                             try:
-                                os.remove(session_file)
+                                if session_file == "session.json":
+                                    os.remove(session_file)
                             except:
                                 pass
                             has_session = False
@@ -217,7 +216,9 @@ class QuotexClient:
                 
                 # If no session or session failed, try browser login
                 if not has_session:
-                    logger.info("No valid session found - attempting browser login...")
+                    logger.info("No valid session - attempting browser login...")
+                    logger.warning("⚠️  Browser login may fail in cloud environments")
+                    logger.info("💡 Run extract_session.py locally and upload session.json to Render")
                     
                     self._client = Quotex(
                         email=Config.EMAIL,
@@ -232,7 +233,7 @@ class QuotexClient:
                         )
                         
                         if not connect_result:
-                            raise Exception("Browser connection failed")
+                            raise Exception("Browser connection returned False")
                         
                         logger.info("✓ Browser login successful!")
                         
@@ -248,7 +249,7 @@ class QuotexClient:
                                 }
                             }
                             
-                            with open(session_file, "w") as f:
+                            with open("session.json", "w") as f:
                                 json.dump(new_session, f, indent=2)
                             logger.info("✓ Session saved for future use")
                         except Exception as e:
@@ -256,20 +257,21 @@ class QuotexClient:
                         
                     except asyncio.TimeoutError:
                         logger.error("Browser login timeout after 60 seconds")
-                        raise ConnectionError("Connection timeout")
+                        raise ConnectionError("Connection timeout - browser automation failed")
                         
                     except SystemExit as e:
                         error_msg = (
-                            "Browser automation failed. This is expected in cloud environments.\n"
-                            "Solution: Upload your local session.json file to Render."
+                            "Browser automation failed in cloud environment.\n"
+                            "SOLUTION: Run 'python extract_session.py' locally, then upload session.json to Render.\n"
+                            "Add SESSION_DATA environment variable or use Secret Files."
                         )
-                        logger.error(f"SystemExit: {error_msg}")
+                        logger.error(error_msg)
                         raise ConnectionError(error_msg)
                 
                 await self._client.change_account("PRACTICE")
                 self._is_connected = True
                 
-                logger.info(f"[SUCCESS] Quotex client connected successfully!")
+                logger.info("[SUCCESS] Quotex client connected!")
                 
                 # Start monitoring tasks
                 if self._keep_alive_task is None or self._keep_alive_task.done():
@@ -284,15 +286,21 @@ class QuotexClient:
                 raise
                 
             except Exception as e:
-                logger.error(f"[ERROR] Connection attempt {attempt}/{max_attempts} failed: {e}")
+                logger.error(f"[ERROR] Connection attempt {attempt}/{Config.MAX_RECONNECT_ATTEMPTS} failed: {e}")
                 self._client = None
                 self._is_connected = False
                 
-                if attempt < max_attempts:
+                if attempt < Config.MAX_RECONNECT_ATTEMPTS:
                     logger.info(f"[WAITING] {Config.RECONNECT_DELAY}s before retry...")
                     await asyncio.sleep(Config.RECONNECT_DELAY)
                 else:
-                    raise ConnectionError(f"Failed to connect after {max_attempts} attempts")
+                    error_msg = (
+                        f"Failed to connect after {Config.MAX_RECONNECT_ATTEMPTS} attempts.\n"
+                        "If in cloud: Upload session.json or set SESSION_DATA environment variable.\n"
+                        "Run 'python extract_session.py' locally to get valid session."
+                    )
+                    logger.error(error_msg)
+                    raise ConnectionError(error_msg)
 
     async def _keep_alive(self):
         """Periodic health check to maintain connection."""
@@ -303,10 +311,9 @@ class QuotexClient:
                 await asyncio.sleep(Config.KEEP_ALIVE_INTERVAL)
                 
                 if self._client and self._is_connected:
-                    # Simple health check
                     balance = await self._client.get_balance()
                     if balance is not None:
-                        logger.debug(f"[KEEPALIVE] OK - Balance: {balance}")
+                        logger.debug(f"[KEEPALIVE] OK - Balance: ${balance}")
                     else:
                         logger.warning("[KEEPALIVE] Failed - no balance returned")
                         await self._handle_disconnect("Keep-alive check failed")
@@ -341,7 +348,7 @@ class QuotexClient:
     async def _handle_disconnect(self, reason: str):
         """Handle disconnection and attempt reconnection."""
         if not self._is_connected:
-            return  # Already disconnected
+            return
             
         logger.warning(f"[DISCONNECT] {reason}")
         self._is_connected = False
@@ -376,7 +383,6 @@ class QuotexClient:
                 logger.error(f"Operation failed (attempt {attempt + 1}/{max_attempts}): {e}")
                 
                 if attempt < max_attempts - 1:
-                    # Mark as disconnected and retry
                     self._is_connected = False
                     await asyncio.sleep(Config.RECONNECT_DELAY)
                 else:
@@ -419,9 +425,6 @@ quotex_client = QuotexClient()
 async def lifespan(app: FastAPI):
     """Manage application startup and shutdown."""
     logger.info("[STARTUP] Application starting up...")
-    
-    # DON'T pre-connect on startup - let first request trigger connection
-    # This prevents blocking during startup in cloud environments
     logger.info("[STARTUP] Ready to accept connections (lazy connect enabled)")
     
     yield
@@ -432,8 +435,8 @@ async def lifespan(app: FastAPI):
 # Initialize FastAPI app
 app = FastAPI(
     title="Quotex Trading API",
-    description="Production-ready API with auto-reconnect for Quotex trading platform",
-    version="2.1.0",
+    description="Production-ready API with session-based auth for Quotex trading platform",
+    version="2.2.0",
     lifespan=lifespan,
     docs_url="/api/docs",
     redoc_url="/api/redoc",
@@ -503,7 +506,7 @@ class TradeResponse(BaseModel):
 
 class TradeResultResponse(BaseModel):
     trade_id: str
-    status: str  # 'win', 'loss', 'open', 'unknown'
+    status: str
     profit: float
     result_data: Optional[Any] = None
     timestamp: datetime
@@ -543,7 +546,7 @@ async def health_check():
         timestamp=datetime.utcnow()
     )
 
-# Balance endpoint with auto-retry
+# Balance endpoint
 @app.get(
     "/api/v1/balance",
     response_model=BalanceResponse,
@@ -557,7 +560,7 @@ async def get_balance():
         for attempt in range(attempts):
             balance = await client.get_balance()
             if balance is not None:
-                logger.info(f"Balance retrieved: {balance}")
+                logger.info(f"Balance retrieved: ${balance}")
                 return float(balance)
             await asyncio.sleep(Config.BALANCE_RETRY_INTERVAL)
         raise TimeoutError("Balance request timed out")
@@ -591,7 +594,6 @@ async def get_candles(request: CandleRequest):
         if candles is None:
             candles = []
         
-        # Return the requested number of candles (up to what's available)
         if len(candles) > request.limit:
             candles = candles[-request.limit:]
         
@@ -624,10 +626,8 @@ async def get_candles(request: CandleRequest):
 async def place_trade(request: TradeRequest):
     """Execute a trade with auto-reconnect."""
     async def _place_trade(client):
-        # Cast amount to int if it's a whole number, essentially
         trade_amount = int(request.amount) if request.amount == int(request.amount) else request.amount
         
-        # Try to get currency for logging
         currency = "Unknown"
         try:
             if hasattr(client, 'api') and hasattr(client.api, 'profile'):
@@ -637,7 +637,7 @@ async def place_trade(request: TradeRequest):
 
         logger.info(
             f"Placing trade: {request.pair} | "
-            f"{request.direction} | ${trade_amount} (type: {type(trade_amount)}) | "
+            f"{request.direction} | ${trade_amount} | "
             f"Currency: {currency} | {request.duration}s"
         )
         return await client.buy(
@@ -703,7 +703,6 @@ async def get_trade_status(trade_id: str):
     async def _get_trade_status(client):
         logger.info(f"Checking trade status: {trade_id}")
         
-        # We'll use the get_result method from the stable API
         if hasattr(client, 'get_result'):
             result, data = await client.get_result(trade_id)
             if result is not None:
@@ -711,8 +710,7 @@ async def get_trade_status(trade_id: str):
                 if isinstance(data, dict):
                     profit = float(data.get("profitAmount", 0))
                 
-                # Normalize result status
-                status_mapped = result.lower() # 'win' or 'loss'
+                status_mapped = result.lower()
                 return status_mapped, profit, data
             
         return "open", 0.0, None
@@ -739,19 +737,17 @@ async def root():
     """API information endpoint."""
     return {
         "service": "Quotex Trading API",
-        "version": "2.1.0",
+        "version": "2.2.0",
         "status": "running",
         "connected": quotex_client._is_connected,
-        "features": ["auto-reconnect", "network-monitoring", "keep-alive"],
+        "features": ["session-auth", "auto-reconnect", "network-monitoring", "keep-alive"],
         "docs": "/api/docs",
         "health": "/health"
     }
 
-
 if __name__ == "__main__":
     import uvicorn
     
-    # Get port from environment variable with safe parsing
     port_env = os.getenv("PORT", "8000").strip()
     try:
         port = int(port_env)
