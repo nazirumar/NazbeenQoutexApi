@@ -19,6 +19,20 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
+# Add this after load_dotenv()
+if os.getenv("SESSION_DATA"):
+    try:
+        import base64
+        session_b64 = os.getenv("SESSION_DATA")
+        session_json = base64.b64decode(session_b64).decode('utf-8')
+        session_data = json.loads(session_json)
+        
+        with open("session.json", "w") as f:
+            json.dump(session_data, f)
+        logger.info("✓ Session loaded from SESSION_DATA environment variable")
+    except Exception as e:
+        logger.error(f"Failed to load session from environment: {e}")
+
 # Load session from environment variable if available
 if os.getenv("SESSION_DATA"):
     try:
@@ -106,9 +120,11 @@ class QuotexClient:
             return self._client
 
     async def _connect(self):
-        """Internal connection method with retry logic."""
+        """Internal connection method with retry logic and session support."""
         attempt = 0
-        while not self._is_shutting_down:
+        max_attempts = 3
+        
+        while not self._is_shutting_down and attempt < max_attempts:
             attempt += 1
             try:
                 # Check internet connection first
@@ -117,26 +133,138 @@ class QuotexClient:
                     await asyncio.sleep(Config.NETWORK_CHECK_INTERVAL)
                     continue
 
-                logger.info(f"[RECONNECT] Connecting to Quotex (attempt {attempt})")
+                logger.info(f"[RECONNECT] Connecting to Quotex (attempt {attempt}/{max_attempts})")
                 self._last_connection_attempt = datetime.utcnow()
                 
-                self._client = Quotex(
-                    email=Config.EMAIL,
-                    password=Config.PASSWORD,
-                    lang=Config.LANG
-                )
+                # Check if we have session data to restore
+                # Check both local and Render secret file locations
+                session_file = "session.json"
+                if not os.path.exists(session_file) and os.path.exists("/etc/secrets/session.json"):
+                    session_file = "/etc/secrets/session.json"
                 
-                try:
-                    await self._client.connect()
-                except SystemExit as e:
-                    error_msg = (
-                        "Browser automation failed. This usually happens in cloud environments. "
-                        "Please use a local instance or configure browser dependencies."
+                has_session = os.path.exists(session_file)
+                
+                if has_session:
+                    logger.info("Found session.json - attempting session restore...")
+                    try:
+                        with open(session_file, "r") as f:
+                            session_data = json.load(f)
+                        
+                        # Create client with session data
+                        self._client = Quotex(
+                            email=Config.EMAIL,
+                            password=Config.PASSWORD,
+                            lang=Config.LANG
+                        )
+                        
+                        # Restore session attributes
+                        if "session_data" in session_data and isinstance(session_data["session_data"], dict):
+                            inner_session = session_data["session_data"]
+                            
+                            # Set cookies if available
+                            if "cookies" in inner_session:
+                                self._client.cookies = inner_session["cookies"]
+                                logger.info("✓ Restored cookies")
+                            
+                            # Set token if available
+                            if "token" in inner_session:
+                                self._client.token = inner_session["token"]
+                                logger.info("✓ Restored token")
+                            
+                            # Set user agent if available
+                            if "user_agent" in inner_session:
+                                self._client.user_agent = inner_session["user_agent"]
+                                logger.info("✓ Restored user agent")
+                        
+                        # Mark as connected without browser automation
+                        self._is_connected = True
+                        logger.info("[SUCCESS] Session restored successfully!")
+                        
+                        # Verify the session works
+                        try:
+                            await self._client.change_account("PRACTICE")
+                            balance = await self._client.get_balance()
+                            
+                            if balance is not None:
+                                logger.info(f"✓ Session verified - Balance: ${balance}")
+                                
+                                # Start monitoring tasks
+                                if self._keep_alive_task is None or self._keep_alive_task.done():
+                                    self._keep_alive_task = asyncio.create_task(self._keep_alive())
+                                
+                                if self._network_monitor_task is None or self._network_monitor_task.done():
+                                    self._network_monitor_task = asyncio.create_task(self._monitor_network())
+                                
+                                return
+                            else:
+                                logger.warning("Session verification failed - session may be expired")
+                                # Delete expired session and try browser login
+                                os.remove(session_file)
+                                has_session = False
+                                
+                        except Exception as e:
+                            logger.warning(f"Session verification error: {e}")
+                            # Session is expired or invalid, remove it
+                            try:
+                                os.remove(session_file)
+                            except:
+                                pass
+                            has_session = False
+                            
+                    except Exception as e:
+                        logger.error(f"Failed to restore session: {e}")
+                        has_session = False
+                
+                # If no session or session failed, try browser login
+                if not has_session:
+                    logger.info("No valid session found - attempting browser login...")
+                    
+                    self._client = Quotex(
+                        email=Config.EMAIL,
+                        password=Config.PASSWORD,
+                        lang=Config.LANG
                     )
-                    logger.error(f"SystemExit caught: {error_msg}")
-                    self._client = None
-                    self._is_connected = False
-                    raise ConnectionError(error_msg)
+                    
+                    try:
+                        connect_result = await asyncio.wait_for(
+                            self._client.connect(),
+                            timeout=60.0
+                        )
+                        
+                        if not connect_result:
+                            raise Exception("Browser connection failed")
+                        
+                        logger.info("✓ Browser login successful!")
+                        
+                        # Save the session for next time
+                        try:
+                            new_session = {
+                                "email": Config.EMAIL,
+                                "lang": Config.LANG,
+                                "session_data": {
+                                    "cookies": getattr(self._client, 'cookies', ''),
+                                    "token": getattr(self._client, 'token', ''),
+                                    "user_agent": getattr(self._client, 'user_agent', '')
+                                }
+                            }
+                            
+                            with open(session_file, "w") as f:
+                                json.dump(new_session, f, indent=2)
+                            logger.info("✓ Session saved for future use")
+                        except Exception as e:
+                            logger.warning(f"Could not save session: {e}")
+                        
+                    except asyncio.TimeoutError:
+                        logger.error("Browser login timeout after 60 seconds")
+                        raise ConnectionError("Connection timeout")
+                        
+                    except SystemExit as e:
+                        error_msg = (
+                            "Browser automation failed. This is expected in cloud environments.\n"
+                            "Solution: Upload your local session.json file to Render."
+                        )
+                        logger.error(f"SystemExit: {error_msg}")
+                        raise ConnectionError(error_msg)
                 
                 await self._client.change_account("PRACTICE")
                 self._is_connected = True
@@ -153,16 +281,18 @@ class QuotexClient:
                 return
                 
             except ConnectionError:
-                # Re-raise ConnectionError as-is (browser automation issue)
                 raise
+                
             except Exception as e:
-                logger.error(f"[ERROR] Connection attempt {attempt} failed: {e}")
+                logger.error(f"[ERROR] Connection attempt {attempt}/{max_attempts} failed: {e}")
                 self._client = None
                 self._is_connected = False
                 
-                # Wait before retry
-                logger.info(f"[WAITING] {Config.RECONNECT_DELAY}s before retry...")
-                await asyncio.sleep(Config.RECONNECT_DELAY)
+                if attempt < max_attempts:
+                    logger.info(f"[WAITING] {Config.RECONNECT_DELAY}s before retry...")
+                    await asyncio.sleep(Config.RECONNECT_DELAY)
+                else:
+                    raise ConnectionError(f"Failed to connect after {max_attempts} attempts")
 
     async def _keep_alive(self):
         """Periodic health check to maintain connection."""
