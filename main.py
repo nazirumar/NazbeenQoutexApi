@@ -616,3 +616,20 @@ async def root():
         "docs": "/api/docs",
         "health": "/health"
     }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    
+    # Get port from environment variable (Render provides this)
+    port = int(os.getenv("PORT", 8000))
+    
+    logger.info(f"Starting server on port {port}")
+    
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=port,
+        log_level="info",
+        access_log=True
+    )
