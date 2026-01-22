@@ -1,7 +1,12 @@
 FROM python:3.11-slim
 
-# Install system dependencies for browser automation
+# Prevent Python from writing .pyc files and enable unbuffered output
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+# Install system dependencies including git and browser automation tools
 RUN apt-get update && apt-get install -y \
+    git \
     wget \
     gnupg \
     ca-certificates \
@@ -34,10 +39,13 @@ ENV DISPLAY=:99
 ENV CHROME_BIN=/usr/bin/chromium
 ENV CHROMEDRIVER_PATH=/usr/bin/chromedriver
 
+# Upgrade pip
+RUN pip install --upgrade pip
+
 # Create app directory
 WORKDIR /app
 
-# Copy requirements first for better caching
+# Copy requirements first for better Docker layer caching
 COPY requirements.txt .
 
 # Install Python dependencies
@@ -47,14 +55,18 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # Create startup script that starts Xvfb and the app
-RUN echo '#!/bin/bash\n\
+RUN printf '#!/bin/bash\n\
+echo "Starting Xvfb..."\n\
 Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp -nolisten unix &\n\
-sleep 2\n\
-exec python main.py' > /app/start.sh && \
+XVFB_PID=$!\n\
+echo "Xvfb started with PID: $XVFB_PID"\n\
+sleep 3\n\
+echo "Starting Quotex API on port ${PORT:-8000}..."\n\
+exec python main.py\n' > /app/start.sh && \
     chmod +x /app/start.sh
 
 # Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD wget --no-verbose --tries=1 --spider http://localhost:${PORT:-8000}/health || exit 1
 
 # Expose port (Render will override this with PORT env var)
