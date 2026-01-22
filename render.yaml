@@ -2,10 +2,10 @@ services:
   - type: web
     name: quotex-api
     env: python
-    region: oregon
-    plan: free
-    branch: main
-    buildCommand: pip install -r requirements.txt
+    buildCommand: |
+      pip install -r requirements.txt
+      playwright install chromium
+      playwright install-deps
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     envVars:
       - key: EMAIL
@@ -14,9 +14,5 @@ services:
         sync: false
       - key: LANG
         value: en
-      - key: BALANCE_TIMEOUT
-        value: "10"
-      - key: BALANCE_RETRY_INTERVAL
-        value: "0.3"
-      - key: ALLOWED_ORIGINS
-        value: "*"
+      - key: PLAYWRIGHT_BROWSERS_PATH
+        value: /opt/render/.cache/ms-playwright

@@ -54,14 +54,15 @@ class Config:
     EMAIL = os.getenv("EMAIL")
     PASSWORD = os.getenv("PASSWORD")
     LANG = os.getenv("LANG", "en")
+    PORT = int(os.getenv("PORT", "8000"))  # Add this for Render
     BALANCE_TIMEOUT = int(os.getenv("BALANCE_TIMEOUT", "10"))
     BALANCE_RETRY_INTERVAL = float(os.getenv("BALANCE_RETRY_INTERVAL", "0.3"))
     
     # Auto-reconnect settings
-    RECONNECT_DELAY = 5  # seconds between reconnection attempts
-    MAX_RECONNECT_ATTEMPTS = 999999  # virtually unlimited
-    KEEP_ALIVE_INTERVAL = 30  # seconds between health checks
-    NETWORK_CHECK_INTERVAL = 10  # seconds between network checks when disconnected
+    RECONNECT_DELAY = 5
+    MAX_RECONNECT_ATTEMPTS = 999999
+    KEEP_ALIVE_INTERVAL = 30
+    NETWORK_CHECK_INTERVAL = 10
 
     @classmethod
     def validate(cls):
@@ -289,11 +290,9 @@ async def lifespan(app: FastAPI):
     """Manage application startup and shutdown."""
     logger.info("[STARTUP] Application starting up...")
     
-    # Pre-connect on startup
-    try:
-        await quotex_client.get_client()
-    except Exception as e:
-        logger.error(f"Startup connection failed (will retry automatically): {e}")
+    # DON'T pre-connect on startup - let first request trigger connection
+    # This prevents blocking during startup in cloud environments
+    logger.info("[STARTUP] Ready to accept connections (lazy connect enabled)")
     
     yield
     
