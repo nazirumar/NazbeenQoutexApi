@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Buffalo Pro v6.5 - Trading Dashboard</title>
+    <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        @keyframes pulse {
+
+            0%,
+            100% {
+                opacity: 1;
+            }
+
+            50% {
+                opacity: 0.5;
+            }
+        }
+
+        .animate-pulse-custom {
+            animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+        }
+
+        .gradient-bg {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        }
+
+        .card-hover:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.2);
+        }
+
+        body {
+            background: linear-gradient(135deg, #1a202c 0%, #2d3748 100%);
+        }
+    </style>
+</head>
+
+<body class="min-h-screen text-white">
+    <div id="app" class="p-6">
+        <!-- Header -->
+        <div class="max-w-7xl mx-auto mb-8">
+            <div class="flex items-center justify-between flex-wrap gap-4">
+                <div>
+                    <h1
+                        class="text-4xl font-bold mb-2 bg-gradient-to-r from-blue-400 to-purple-500 bg-clip-text text-transparent">
+                        <i class="fas fa-chart-line mr-2"></i>Buffalo Pro v6.5
+                    </h1>
+                    <p class="text-gray-400">Advanced Candlestick Psychology Trading Bot</p>
+                </div>
+                <div class="flex items-center gap-3">
+                    <button id="startStopBtn" onclick="toggleBot()"
+                        class="flex items-center gap-2 px-6 py-3 rounded-lg font-semibold transition-all bg-green-500 hover:bg-green-600">
+                        <i class="fas fa-play"></i>
+                        <span>Start Bot</span>
+                    </button>
+                    <button onclick="showSettings()"
+                        class="p-3 bg-gray-800 rounded-lg border border-gray-700 hover:border-gray-600 transition-all">
+                        <i class="fas fa-cog text-xl"></i>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Status Bar -->
+            <div class="mt-4 flex items-center gap-4 bg-gray-800 rounded-lg p-4 border border-gray-700 flex-wrap">
+                <div class="flex items-center gap-2">
+                    <div id="statusIndicator" class="w-3 h-3 rounded-full bg-gray-500"></div>
+                    <span id="statusText" class="text-sm font-medium">STOPPED</span>
+                </div>
+                <div class="h-4 w-px bg-gray-700"></div>
+                <div class="text-sm text-gray-400">Connection: <span id="wsStatus"
+                        class="text-yellow-400 font-medium">Connecting...</span></div>
+                <div class="h-4 w-px bg-gray-700"></div>
+                <div class="text-sm text-gray-400">Mode: <span id="modeText" class="text-white font-medium">-</span>
+                </div>
+                <div class="h-4 w-px bg-gray-700"></div>
+                <div class="text-sm text-gray-400">Active Pairs: <span id="activePairs"
+                        class="text-white font-medium">0</span></div>
+                <div class="h-4 w-px bg-gray-700"></div>
+                <div class="text-sm text-gray-400">
+                    Streak: <span id="streakText" class="font-bold ml-1 text-white">0</span>
+                </div>
+                <div class="h-4 w-px bg-gray-700"></div>
+                <div id="heartbeatContainer" class="text-xs text-gray-500 italic flex items-center gap-1">
+                    <i class="fas fa-sync-alt"></i> Last sync: <span id="lastSyncTime">Never</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Stats Grid -->
+        <div class="max-w-7xl mx-auto mb-8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+            <div
+                class="card-hover bg-gradient-to-br from-gray-800 to-gray-900 rounded-xl p-6 border border-gray-700 transition-all">
+                <div class="flex items-start justify-between mb-4">
+                    <div class="bg-gradient-to-br from-blue-500 to-blue-600 p-3 rounded-lg">
+                        <i class="fas fa-wallet text-2xl text-white"></i>
+                    </div>
+                    <div id="balanceTrend" class="flex items-center gap-1 text-sm font-semibold text-gray-400">
+                        <i class="fas fa-minus text-xs"></i>0%
+                    </div>
+                </div>
+                <h3 class="text-gray-400 text-sm font-medium mb-1">Current Balance</h3>
+                <p id="balanceAmount" class="text-white text-2xl font-bold mb-1">₦0</p>
+                <p id="balanceUSD" class="text-gray-500 text-xs">$0.00</p>
+            </div>
+
+            <div
+                class="card-hover bg-gradient-to-br from-gray-800 to-gray-900 rounded-xl p-6 border border-gray-700 transition-all">
+                <div class="flex items-start justify-between mb-4">
+                    <div class="bg-gradient-to-br from-green-500 to-green-600 p-3 rounded-lg">
+                        <i class="fas fa-bullseye text-2xl text-white"></i>
+                    </div>
+                </div>
+                <h3 class="text-gray-400 text-sm font-medium mb-1">Win Rate</h3>
+                <p id="winRate" class="text-white text-2xl font-bold mb-1">0%</p>
+                <p id="recentWinRate" class="text-gray-500 text-xs">Recent: 0%</p>
+            </div>
+
+            <div
+                class="card-hover bg-gradient-to-br from-gray-800 to-gray-900 rounded-xl p-6 border border-gray-700 transition-all">
+                <div class="flex items-start justify-between mb-4">
+                    <div class="bg-gradient-to-br from-purple-500 to-purple-600 p-3 rounded-lg">
+                        <i class="fas fa-chart-bar text-2xl text-white"></i>
+                    </div>
+                </div>
+                <h3 class="text-gray-400 text-sm font-medium mb-1">Total Trades</h3>
+                <p id="totalTrades" class="text-white text-2xl font-bold mb-1">0</p>
+                <p id="winLoss" class="text-gray-500 text-xs">0W / 0L</p>
+            </div>
+
+            <div
+                class="card-hover bg-gradient-to-br from-gray-800 to-gray-900 rounded-xl p-6 border border-gray-700 transition-all">
+                <div class="flex items-start justify-between mb-4">
+                    <div id="pnlIcon" class="bg-gradient-to-br from-orange-500 to-orange-600 p-3 rounded-lg">
+                        <i class="fas fa-chart-line text-2xl text-white"></i>
+                    </div>
+                    <div id="pnlTrend" class="flex items-center gap-1 text-sm font-semibold text-gray-400">
+                        <i class="fas fa-minus text-xs"></i>0%
+                    </div>
+                </div>
+                <h3 class="text-gray-400 text-sm font-medium mb-1">Daily P&L</h3>
+                <p id="dailyPnL" class="text-white text-2xl font-bold mb-1">₦0</p>
+                <p id="pnlStatus" class="text-gray-500 text-xs">Neutral</p>
+            </div>
+        </div>
+
+        <!-- Main Content -->
+        <div class="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <!-- Recent Trades -->
+            <div class="lg:col-span-2">
+                <div class="bg-gray-800/50 rounded-xl p-6 border border-gray-700">
+                    <div class="flex items-center justify-between mb-6">
+                        <h2 class="text-xl font-bold"><i class="fas fa-history mr-2"></i>Recent Trades</h2>
+                        <button onclick="refreshTrades()"
+                            class="text-blue-400 hover:text-blue-300 text-sm font-medium flex items-center gap-1">
+                            <i class="fas fa-sync-alt"></i> Refresh
+                        </button>
+                    </div>
+                    <div id="tradesContainer" class="space-y-3">
+                        <div class="text-center py-12 text-gray-500">
+                            <i class="fas fa-chart-line text-5xl mb-3 opacity-50"></i>
+                            <p>No trades yet. Start the bot to begin trading.</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Signals & Performance -->
+            <div class="space-y-6">
+                <!-- Active Signals -->
+                <div class="bg-gray-800/50 rounded-xl p-6 border border-gray-700">
+                    <h2 class="text-xl font-bold mb-6"><i class="fas fa-broadcast-tower mr-2"></i>Active Signals</h2>
+                    <div id="signalsContainer" class="space-y-3">
+                        <div class="text-center py-8 text-gray-500">
+                            <i class="fas fa-satellite-dish text-4xl mb-2 opacity-50"></i>
+                            <p class="text-sm">Scanning for signals...</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Performance Summary -->
+                <div
+                    class="bg-gradient-to-br from-blue-500/10 to-purple-500/10 rounded-xl p-6 border border-blue-500/20">
+                    <div class="flex items-center gap-2 mb-4">
+                        <i class="fas fa-trophy text-yellow-400 text-xl"></i>
+                        <h3 class="font-bold">Performance</h3>
+                    </div>
+                    <div class="space-y-3">
+                        <div class="flex justify-between items-center">
+                            <span class="text-gray-400 text-sm">Total P&L</span>
+                            <span id="totalPnL" class="font-bold text-white">₦0</span>
+                        </div>
+                        <div class="flex justify-between items-center">
+                            <span class="text-gray-400 text-sm">Max Drawdown</span>
+                            <span id="maxDrawdown" class="font-bold text-red-400">0%</span>
+                        </div>
+                        <div class="flex justify-between items-center">
+                            <span class="text-gray-400 text-sm">ROI</span>
+                            <span id="roi" class="font-bold text-white">0%</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Pattern Detection -->
+        <div class="max-w-7xl mx-auto mt-6 bg-gray-800/50 rounded-xl p-6 border border-gray-700">
+            <h3 class="font-bold mb-4 text-lg"><i class="fas fa-brain mr-2"></i>Active Pattern Detection</h3>
+            <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                <div class="bg-gray-900 rounded-lg p-3 border border-gray-700">
+                    <div class="flex items-center gap-2">
+                        <div class="w-2 h-2 rounded-full bg-green-500"></div>
+                        <span class="text-xs text-gray-300">Hammer Rejection</span>
+                    </div>
+                </div>
+                <div class="bg-gray-900 rounded-lg p-3 border border-gray-700">
+                    <div class="flex items-center gap-2">
+                        <div class="w-2 h-2 rounded-full bg-green-500"></div>
+                        <span class="text-xs text-gray-300">5 Green Stack</span>
+                    </div>
+                </div>
+                <div class="bg-gray-900 rounded-lg p-3 border border-gray-700">
+                    <div class="flex items-center gap-2">
+                        <div class="w-2 h-2 rounded-full bg-green-500"></div>
+                        <span class="text-xs text-gray-300">Double Bottom</span>
+                    </div>
+                </div>
+                <div class="bg-gray-900 rounded-lg p-3 border border-gray-700">
+                    <div class="flex items-center gap-2">
+                        <div class="w-2 h-2 rounded-full bg-green-500"></div>
+                        <span class="text-xs text-gray-300">Triple Push</span>
+                    </div>
+                </div>
+                <div class="bg-gray-900 rounded-lg p-3 border border-gray-700">
+                    <div class="flex items-center gap-2">
+                        <div class="w-2 h-2 rounded-full bg-green-500"></div>
+                        <span class="text-xs text-gray-300">Failed Breakout</span>
+                    </div>
+                </div>
+                <div class="bg-gray-900 rounded-lg p-3 border border-gray-700">
+                    <div class="flex items-center gap-2">
+                        <div class="w-2 h-2 rounded-full bg-green-500"></div>
+                        <span class="text-xs text-gray-300">Stairs Pattern</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal"
+        class="hidden fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4">
+        <div class="bg-gray-800 rounded-xl p-8 max-w-md w-full border border-gray-700">
+            <div class="flex items-center justify-between mb-6">
+                <h2 class="text-2xl font-bold"><i class="fas fa-cog mr-2"></i>Settings</h2>
+                <button onclick="closeSettings()" class="text-gray-400 hover:text-white">
+                    <i class="fas fa-times text-xl"></i>
+                </button>
+            </div>
+            <form id="settingsForm" class="space-y-4">
+                <div>
+                    <label class="block text-sm font-medium mb-2">Quotex Email</label>
+                    <input type="email" id="emailInput"
+                        class="w-full bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 focus:outline-none focus:border-blue-500">
+                </div>
+                <div>
+                    <label class="block text-sm font-medium mb-2">Quotex Password</label>
+                    <input type="password" id="passwordInput"
+                        class="w-full bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 focus:outline-none focus:border-blue-500">
+                </div>
+                <div>
+                    <label class="block text-sm font-medium mb-2">Min Score to Trade</label>
+                    <input type="number" id="minScoreInput" step="0.1"
+                        class="w-full bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 focus:outline-none focus:border-blue-500">
+                </div>
+                <div>
+                    <label class="block text-sm font-medium mb-2">Risk Per Trade (%)</label>
+                    <input type="number" id="riskPercentInput" step="0.1"
+                        class="w-full bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 focus:outline-none focus:border-blue-500">
+                </div>
+                <div>
+                    <label class="block text-sm font-medium mb-2">Max Daily Loss (%)</label>
+                    <input type="number" id="maxDailyLossInput" step="0.1"
+                        class="w-full bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 focus:outline-none focus:border-blue-500">
+                </div>
+                <button type="submit"
+                    class="w-full bg-blue-500 hover:bg-blue-600 text-white font-semibold py-3 rounded-lg transition-all">
+                    <i class="fas fa-save mr-2"></i>Save Settings
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <script>
+        const socket = io({
+            transports: ['websocket', 'polling'],
+            reconnectionAttempts: 5,
+            timeout: 10000
+        });
+        let botRunning = false;
+
+        // WebSocket Events
+        socket.on('connect', () => {
+            console.log('Connected to server');
+            document.getElementById('wsStatus').textContent = 'Online';
+            document.getElementById('wsStatus').className = 'text-green-400';
+        });
+
+        socket.on('disconnect', () => {
+            console.log('Disconnected');
+            document.getElementById('wsStatus').textContent = 'Offline';
+            document.getElementById('wsStatus').className = 'text-red-400';
+        });
+
+        socket.on('bot_state', (state) => {
+            updateDashboard(state);
+        });
+
+        socket.on('trade_executed', (trade) => {
+            showNotification('Trade Executed', `${trade.symbol} ${trade.direction} - ₦${trade.amount.toLocaleString()}`, 'info');
+        });
+
+        socket.on('error', (error) => {
+            showNotification('Error', error.message, 'error');
+        });
+
+        socket.on('heartbeat', (data) => {
+            const time = new Date().toLocaleTimeString();
+            document.getElementById('lastSyncTime').textContent = time;
+            document.getElementById('heartbeatContainer').classList.add('text-blue-400');
+            setTimeout(() => {
+                document.getElementById('heartbeatContainer').classList.remove('text-blue-400');
+            }, 500);
+        });
+
+        // Functions
+        function toggleBot() {
+            if (botRunning) {
+                socket.emit('stop_bot');
+            } else {
+                const config = {
+                    email: document.getElementById('emailInput').value,
+                    password: document.getElementById('passwordInput').value,
+                    min_score: parseFloat(document.getElementById('minScoreInput').value) || 4.0,
+                    risk_percent: parseFloat(document.getElementById('riskPercentInput').value) || 1.5,
+                    max_daily_loss: parseFloat(document.getElementById('maxDailyLossInput').value) || 8
+                };
+                socket.emit('start_bot', { config });
+            }
+        }
+
+        function updateDashboard(state) {
+            botRunning = state.running;
+
+            // Update button
+            const btn = document.getElementById('startStopBtn');
+            if (botRunning) {
+                btn.className = 'flex items-center gap-2 px-6 py-3 rounded-lg font-semibold transition-all bg-red-500 hover:bg-red-600';
+                btn.innerHTML = '<i class="fas fa-pause"></i><span>Stop Bot</span>';
+            } else {
+                btn.className = 'flex items-center gap-2 px-6 py-3 rounded-lg font-semibold transition-all bg-green-500 hover:bg-green-600';
+                btn.innerHTML = '<i class="fas fa-play"></i><span>Start Bot</span>';
+            }
+
+            // Update status
+            const indicator = document.getElementById('statusIndicator');
+            const statusText = document.getElementById('statusText');
+            if (botRunning) {
+                indicator.className = 'w-3 h-3 rounded-full bg-green-500 animate-pulse-custom';
+                statusText.textContent = 'ACTIVE';
+            } else {
+                indicator.className = 'w-3 h-3 rounded-full bg-gray-500';
+                statusText.textContent = 'STOPPED';
+            }
+
+            document.getElementById('modeText').textContent = state.mode || '-';
+            document.getElementById('activePairs').textContent = state.active_pairs || 0;
+
+            const streak = state.current_streak || 0;
+            const streakEl = document.getElementById('streakText');
+            streakEl.textContent = (streak >= 0 ? '+' : '') + streak;
+            streakEl.className = `font-bold ml-1 ${streak >= 0 ? 'text-green-400' : 'text-red-400'}`;
+
+            // Update stats
+            if (state.stats) {
+                const stats = state.stats;
+                document.getElementById('balanceAmount').textContent = `₦${stats.balance.toLocaleString()}`;
+                document.getElementById('balanceUSD').textContent = `$${(stats.balance / 1500).toFixed(2)}`;
+                document.getElementById('winRate').textContent = `${stats.win_rate}%`;
+                document.getElementById('recentWinRate').textContent = `Recent: ${stats.recent_win_rate}%`;
+                document.getElementById('totalTrades').textContent = stats.total_trades;
+                document.getElementById('winLoss').textContent = `${stats.winning_trades}W / ${stats.losing_trades}L`;
+                document.getElementById('dailyPnL').textContent = `₦${Math.abs(stats.daily_pnl).toLocaleString()}`;
+                document.getElementById('totalPnL').textContent = `₦${Math.abs(stats.total_pnl).toLocaleString()}`;
+                document.getElementById('maxDrawdown').textContent = `${stats.max_drawdown}%`;
+
+                const roi = ((stats.balance - stats.initial_balance) / stats.initial_balance * 100);
+                document.getElementById('roi').textContent = `${roi >= 0 ? '+' : ''}${roi.toFixed(2)}%`;
+            }
+
+            // Update trades
+            if (state.recent_trades && state.recent_trades.length > 0) {
+                renderTrades(state.recent_trades);
+            }
+
+            // Update signals
+            if (state.active_signals && state.active_signals.length > 0) {
+                renderSignals(state.active_signals);
+            }
+        }
+
+        function renderTrades(trades) {
+            const container = document.getElementById('tradesContainer');
+            container.innerHTML = trades.map(trade => `
+                <div class="flex items-center justify-between p-4 bg-gray-800 rounded-lg border border-gray-700 hover:border-gray-600 transition-all">
+                    <div class="flex items-center gap-4">
+                        <div class="w-2 h-12 rounded-full ${trade.result === 'win' ? 'bg-green-500' : trade.result === 'loss' ? 'bg-red-500' : 'bg-yellow-500'}"></div>
+                        <div>
+                            <div class="flex items-center gap-2 mb-1">
+                                <span class="text-white font-semibold">${trade.symbol}</span>
+                                <span class="text-xs px-2 py-1 rounded ${trade.direction === 'CALL' ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}">
+                                    ${trade.direction}
+                                </span>
+                            </div>
+                            <p class="text-gray-400 text-sm">${trade.pattern || 'UNKNOWN'}</p>
+                        </div>
+                    </div>
+                    <div class="text-right">
+                        <p class="font-bold text-lg ${trade.pnl >= 0 ? 'text-green-400' : 'text-red-400'}">
+                            ₦${Math.abs(trade.pnl).toLocaleString()}
+                        </p>
+                        <p class="text-gray-500 text-xs">${trade.time}</p>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function renderSignals(signals) {
+            const container = document.getElementById('signalsContainer');
+            container.innerHTML = signals.map(signal => `
+                <div class="bg-gradient-to-br from-gray-800 to-gray-900 rounded-lg p-4 border-l-4 border-yellow-500">
+                    <div class="flex items-center justify-between mb-3">
+                        <div>
+                            <h4 class="text-white font-semibold">${signal.symbol}</h4>
+                            <p class="text-gray-400 text-sm">${signal.pattern}</p>
+                        </div>
+                        <div class="text-right">
+                            <div class="flex items-center gap-2 mb-1">
+                                <span class="text-yellow-400 text-2xl font-bold">${signal.score}</span>
+                                <span class="text-gray-500 text-sm">/10</span>
+                            </div>
+                            <span class="text-xs px-2 py-1 rounded ${signal.direction === 'BUY' ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}">
+                                ${signal.direction}
+                            </span>
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-3 gap-2 text-xs">
+                        <div>
+                            <span class="text-gray-500">RSI</span>
+                            <p class="text-white font-medium">${signal.rsi}</p>
+                        </div>
+                        <div>
+                            <span class="text-gray-500">ADX</span>
+                            <p class="text-white font-medium">${signal.adx}</p>
+                        </div>
+                        <div>
+                            <span class="text-gray-500">S/R</span>
+                            <p class="text-white font-medium">${signal.srZone}</p>
+                        </div>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function showSettings() {
+            document.getElementById('settingsModal').classList.remove('hidden');
+            loadConfig();
+        }
+
+        function closeSettings() {
+            document.getElementById('settingsModal').classList.add('hidden');
+        }
+
+        function loadConfig() {
+            fetch('/api/config')
+                .then(r => r.json())
+                .then(config => {
+                    document.getElementById('emailInput').value = config.email || '';
+                    document.getElementById('minScoreInput').value = config.min_score || 4.0;
+                    document.getElementById('riskPercentInput').value = config.risk_percent || 1.5;
+                    document.getElementById('maxDailyLossInput').value = config.max_daily_loss || 8;
+                });
+        }
+
+        document.getElementById('settingsForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const config = {
+                email: document.getElementById('emailInput').value,
+                password: document.getElementById('passwordInput').value,
+                min_score: parseFloat(document.getElementById('minScoreInput').value),
+                risk_percent: parseFloat(document.getElementById('riskPercentInput').value),
+                max_daily_loss: parseFloat(document.getElementById('maxDailyLossInput').value)
+            };
+
+            fetch('/api/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(config)
+            })
+                .then(r => r.json())
+                .then(() => {
+                    showNotification('Success', 'Settings saved successfully', 'success');
+                    closeSettings();
+                });
+        });
+
+        function refreshTrades() {
+            fetch('/api/trades')
+                .then(r => r.json())
+                .then(data => {
+                    if (data.trades) renderTrades(data.trades);
+                });
+        }
+
+        function showNotification(title, message, type) {
+            // Simple notification - you can enhance this
+            alert(`${title}: ${message}`);
+        }
+
+        // Load initial data
+        loadConfig();
+    </script>
+</body>
+
+</html>
