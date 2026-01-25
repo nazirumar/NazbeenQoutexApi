@@ -1,0 +1,19 @@
+services:
+  - type: worker
+    name: pyquotex-bot
+    env: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    envVars:
+      - key: QUOTEX_EMAIL
+        sync: false
+      - key: QUOTEX_PASSWORD
+        sync: false
+      - key: TRADE_AMOUNT
+        value: "10"
+      - key: DEMO_MODE
+        value: "true"
+      - key: HEADLESS
+        value: "true"
+      - key: LOG_LEVEL
+        value: "INFO"

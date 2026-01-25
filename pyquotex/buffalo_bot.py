@@ -1,28 +1,35 @@
+"""
+BUFFALO PRO v6.0 - ELITE PROFESSIONAL TRADING BOT
+Direct Pyquotex Integration with Advanced Institutional Features
+
+PROFESSIONAL FEATURES:
+✅ ATR Spike Filter - Avoid chaotic markets
+✅ Session Opening/Closing Filter - Skip volatility spikes  
+✅ Multi-Timeframe Confirmation - 1m + 5m alignment
+✅ Volatility-Adjusted Position Sizing - Smart risk management
+✅ Dynamic Score Threshold - Adapts to performance
+✅ Pattern Performance Tracking - Learn from history
+✅ Market Regime Detection - Trade only quality setups
+✅ Enhanced ADX Filter - 30+ for strong trends
+
+SETUP:
+1. pip install git+https://github.com/cleitonleonel/pyquotex.git pandas numpy python-dotenv
+2. Set your credentials in .env file or in the CONFIG section below
+3. Run: python buffalo_pro_v6.py
+"""
+
 import pandas as pd
 import asyncio
 import time
 import json
 import os
 import numpy as np
-import threading
-from flask import Flask, render_template_string
 from dotenv import load_dotenv
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, List, Tuple
 from collections import deque, defaultdict
 from pyquotex.stable_api import Quotex
 import sys
-
-# Ensure parent directory is in sys.path for session_handler import
-current_dir = os.path.dirname(os.path.abspath(__file__))
-parent_dir = os.path.dirname(current_dir)
-if parent_dir not in sys.path:
-    sys.path.append(parent_dir)
-
-try:
-    from session_handler import SessionHandler
-except ImportError:
-    SessionHandler = None
 
 sys.stdout.reconfigure(encoding='utf-8')
 load_dotenv()
@@ -333,242 +340,34 @@ class MarketSession:
         return True, "Stable period"
 
 # ================================================================================
-# DASHBOARD DATA & SERVER
-# ================================================================================
-
-# Global data for dashboard
-dashboard_data = {
-    'balance': 0,
-    'total_trades': 0,
-    'wins': 0,
-    'losses': 0,
-    'win_rate': 0,
-    'current_streak': 0,
-    'daily_pnl': 0,
-    'max_drawdown': 0,
-    'last_update': 'Never',
-    'status': 'Initializing...',
-    'active_pairs': 0,
-    'recent_trades': deque(maxlen=10),
-    'mode': 'DEMO'
-}
-
-DASHBOARD_TEMPLATE = """
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Buffalo Pro v6.0 Dashboard</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="refresh" content="5">
-    <style>
-        :root {
-            --bg: #0f172a;
-            --card: #1e293b;
-            --accent: #38bdf8;
-            --green: #4ade80;
-            --red: #f87171;
-            --text: #f8fafc;
-            --muted: #94a3b8;
-        }
-        body { font-family: 'Inter', system-ui, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 20px; }
-        .container { max-width: 1000px; margin: 0 auto; }
-        .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; background: var(--card); padding: 20px; border-radius: 12px; border: 1px solid #334155; }
-        .status-badge { background: #064e3b; color: var(--green); padding: 4px 12px; border-radius: 20px; font-size: 0.8rem; font-weight: bold; border: 1px solid var(--green); }
-        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin-bottom: 20px; }
-        .stat-card { background: var(--card); padding: 20px; border-radius: 12px; border: 1px solid #334155; }
-        .stat-label { color: var(--muted); font-size: 0.85rem; margin-bottom: 5px; }
-        .stat-value { font-size: 1.5rem; font-weight: 700; color: var(--accent); }
-        .win { color: var(--green); }
-        .loss { color: var(--red); }
-        .trade-table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 12px; overflow: hidden; border: 1px solid #334155; }
-        .trade-table th { text-align: left; padding: 12px 15px; background: #334155; color: var(--muted); font-size: 0.8rem; text-transform: uppercase; }
-        .trade-table td { padding: 12px 15px; border-bottom: 1px solid #334155; }
-        .footer { text-align: center; margin-top: 30px; color: var(--muted); font-size: 0.8rem; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <div>
-                <h1 style="margin:0; font-size: 1.2rem;">🚀 BUFFALO PRO <span style="color:var(--accent)">v6.0</span></h1>
-                <p style="margin:5px 0 0 0; color:var(--muted); font-size:0.8rem">Production Ready • Render Deployment</p>
-            </div>
-            <div style="text-align:right">
-                <span class="status-badge">{{ data.status }}</span>
-                <p style="margin:5px 0 0 0; color:var(--muted); font-size:0.7rem">Last Update: {{ data.last_update }}</p>
-            </div>
-        </div>
-
-        <div class="stats-grid">
-            <div class="stat-card">
-                <div class="stat-label">Wallet Balance ({{ data.mode }})</div>
-                <div class="stat-value">₦{{ "{:,.2f}".format(data.balance) }}</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-label">Total P&L</div>
-                <div class="stat-value {{ 'win' if data.daily_pnl >= 0 else 'loss' }}">
-                    ₦{{ "{:,.2f}".format(data.daily_pnl) }}
-                </div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-label">Win Rate</div>
-                <div class="stat-value">{{ data.win_rate }}%</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-label">Active Pairs</div>
-                <div class="stat-value">{{ data.active_pairs }}</div>
-            </div>
-        </div>
-
-        <h3 style="margin-bottom: 10px;">Recent Signals & Trades</h3>
-        <table class="trade-table">
-            <thead>
-                <tr>
-                    <th>Time</th>
-                    <th>Symbol</th>
-                    <th>Type</th>
-                    <th>Amount</th>
-                    <th>Result</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for trade in data.recent_trades %}
-                <tr>
-                    <td>{{ trade.time }}</td>
-                    <td><b>{{ trade.symbol }}</b></td>
-                    <td><span class="{{ 'win' if trade.direction == 'call' else 'loss' }}">{{ trade.direction.upper() }}</span></td>
-                    <td>₦{{ "{:,.2f}".format(trade.amount) }}</td>
-                    <td><span class="{{ 'win' if trade.result == 'win' else 'loss' if trade.result == 'loss' else 'muted' }}">{{ trade.result.upper() }}</span></td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-
-        <div class="footer">
-            &copy; 2026 Nazbeen AI • Buffalo Pro Trading System
-        </div>
-    </div>
-</body>
-</html>
-"""
-
-class DashboardServer:
-    def __init__(self, port=10000):
-        self.app = Flask(__name__)
-        self.port = port
-        self.define_routes()
-
-    def define_routes(self):
-        @self.app.route('/')
-        def index():
-            return render_template_string(DASHBOARD_TEMPLATE, data=dashboard_data)
-
-    def run(self):
-        # Use simple WSGI server for dashboard
-        from werkzeug.serving import run_simple
-        run_simple('0.0.0.0', self.port, self.app, threaded=True, use_reloader=False)
-
-    @staticmethod
-    def start_in_background():
-        # Render provides PORT env var, fallback to 10000
-        port = int(os.environ.get("PORT", 10000))
-        server = DashboardServer(port)
-        thread = threading.Thread(target=server.run, daemon=True)
-        thread.start()
-        print(f"🌐 [DASHBOARD] Web interface starting on port {port}...")
-        return server
-
-# ================================================================================
 # QUOTEX CLIENT
 # ================================================================================
 
 class QuotexClient:
-    """Wrapper for pyquotex library with session and Render support"""
+    """Wrapper for pyquotex library"""
     
-    def __init__(self, email: str, password: str, session_file: str = "session.json"):
+    def __init__(self, email: str, password: str):
         self.email = email
         self.password = password
-        self.session_file = session_file
         self.client = Quotex(email=email, password=password)
         self.is_connected = False
         self.account_type = "PRACTICE"  # Change to "REAL" when ready
-
+    
     async def connect(self) -> bool:
-        """Connect with session-first logic and Render support"""
-        
-        # Detect if we are on Render or similar restricted environments
-        is_restricted = os.getenv("RENDER") == "true" or os.getenv("SESSION_ONLY") == "true"
-        
-        # Try loading session first using standalone handler
-        session_loaded = False
-        if SessionHandler:
-            if SessionHandler.inject_session(self.client, self.session_file):
-                print(f"✅ [SESSION] Connection ready via session handler.")
-                session_loaded = True
+        """Connect to Quotex platform"""
+        try:
+            check, reason = await self.client.connect()
+            if check:
+                print(f"✅ Connected to Quotex as {self.email}")
+                self.is_connected = True
+                return True
             else:
-                print(f"ℹ️ [SESSION] No valid session found or injection failed.")
-        
-        if session_loaded:
-            # Try to connect with injected session
-            try:
-                # Add timeout to prevent hanging
-                check, reason = await asyncio.wait_for(
-                    self.client.connect(), 
-                    timeout=30.0
-                )
-                
-                if check:
-                    print("✅ [SESSION] WebSocket connected successfully")
-                    self.is_connected = True
-                    return True
-                else:
-                    print(f"⚠️ [SESSION] WebSocket failed: {reason}")
-                    
-                    # If on Render, can't retry with Playwright
-                    if is_restricted:
-                        print("❌ [CRITICAL] Session expired. Please update session.json")
-                        print("💡 Run session generator locally and upload new session.json")
-                        return False
-                    
-                    # Not restricted - try standard login
-                    print("🔄 [AUTH] Attempting standard login...")
-                    
-            except asyncio.TimeoutError:
-                print("⚠️ [SESSION] Connection timeout")
-                if is_restricted:
-                    print("❌ [CRITICAL] Session may be expired. Please update session.json")
-                    return False
-                    
-            except Exception as e:
-                print(f"⚠️ [SESSION] Connection error: {e}")
-                if is_restricted:
-                    print("❌ [CRITICAL] Please update session.json")
-                    return False
-
-        # Fallback to standard login if NOT in restricted mode
-        if not is_restricted:
-            print(f"🔄 [AUTH] Attempting standard login (Playwright/Requests)...")
-            try:
-                check, reason = await self.client.connect()
-                if check:
-                    print(f"✅ Connected to Quotex as {self.email}")
-                    
-                    # Save new session for future use
-                    if SessionHandler:
-                        SessionHandler.save_session(self.client, self.session_file)
-                        print("💾 [SESSION] New session saved")
-                    
-                    self.is_connected = True
-                    return True
-                else:
-                    print(f"❌ Connection failed: {reason}")
-                    return False
-            except Exception as e:
-                print(f"❌ Connection error: {e}")
+                print(f"❌ Connection failed: {reason}")
                 return False
-        
-        return False
-
+        except Exception as e:
+            print(f"❌ Connection error: {e}")
+            return False
+    
     async def get_balance(self) -> Optional[float]:
         """Get current account balance"""
         try:
@@ -712,11 +511,6 @@ class RiskManager:
         self.current_balance = balance
         drawdown = ((self.initial_balance - balance) / self.initial_balance) * 100
         self.max_drawdown = max(self.max_drawdown, drawdown)
-        
-        # Update dashboard
-        dashboard_data['balance'] = balance
-        dashboard_data['max_drawdown'] = round(self.max_drawdown, 2)
-        dashboard_data['last_update'] = datetime.now().strftime('%H:%M:%S')
     
     def log_trade(self, symbol: str, direction: str, amount: float, result: str, pnl: float):
         """Log a completed trade"""
@@ -740,24 +534,6 @@ class RiskManager:
             self.current_streak = min(0, self.current_streak) - 1
         
         self.daily_pnl += pnl
-        
-        # Update dashboard
-        stats = self.get_stats()
-        dashboard_data['wins'] = stats['winning_trades']
-        dashboard_data['losses'] = stats['losing_trades']
-        dashboard_data['win_rate'] = stats['win_rate']
-        dashboard_data['total_trades'] = stats['total_trades']
-        dashboard_data['current_streak'] = stats['current_streak']
-        dashboard_data['daily_pnl'] = stats['daily_pnl']
-        
-        dashboard_data['recent_trades'].appendleft({
-            'time': trade['time'].strftime('%H:%M:%S'),
-            'symbol': symbol,
-            'direction': direction,
-            'amount': amount,
-            'result': result
-        })
-        
         self.save_data()
     
     def can_trade(self) -> Tuple[bool, str]:
@@ -1586,14 +1362,6 @@ async def main():
     
     print(f"✅ Balance: ₦{balance:,.2f} (${balance/USD_TO_NGN:,.2f})")
     
-    # Update initial dashboard state
-    dashboard_data['balance'] = balance
-    dashboard_data['mode'] = quotex_client.account_type
-    dashboard_data['status'] = 'Active'
-    
-    # Start Dashboard Server
-    DashboardServer.start_in_background()
-
     # Initialize managers
     risk_manager = RiskManager(balance, RISK_CONFIG)
     pattern_tracker = PatternPerformanceTracker()
@@ -1878,10 +1646,6 @@ async def main():
                           f"Pairs: {len(active_symbols)} | Bal: ₦{balance:,.2f} | "
                           f"W/L: {stats['winning_trades']}/{stats['losing_trades']} | "
                           f"WR: {stats['win_rate']}% | Threshold: {MIN_SCORE_TO_TRADE}")
-                    
-                    # Update dashboard
-                    dashboard_data['active_pairs'] = len(active_symbols)
-                    dashboard_data['last_update'] = datetime.now().strftime('%H:%M:%S')
                 
                 # Execute trade if signal found
                 if best_global and can_trade and is_stable:
