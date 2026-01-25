@@ -492,9 +492,9 @@ class QuotexClient:
         self.client = Quotex(email=email, password=password)
         self.is_connected = False
         self.account_type = "PRACTICE"  # Change to "REAL" when ready
-    
+
     async def connect(self) -> bool:
-        """Connect with session-first logic and Render readiness"""
+        """Connect with session-first logic and Render support"""
         
         # Detect if we are on Render or similar restricted environments
         is_restricted = os.getenv("RENDER") == "true" or os.getenv("SESSION_ONLY") == "true"
@@ -508,42 +508,67 @@ class QuotexClient:
             else:
                 print(f"ℹ️ [SESSION] No valid session found or injection failed.")
         
-        if not session_loaded and is_restricted:
-            print(f"❌ [CRITICAL] Running on Render without a valid session. Playwright is disabled.")
-            print(f"💡 [HELP] Please update your session.json locally and upload it to Render.")
-            return False
-
         if session_loaded:
             # Try to connect with injected session
             try:
-                check, reason = await self.client.connect()
+                # Add timeout to prevent hanging
+                check, reason = await asyncio.wait_for(
+                    self.client.connect(), 
+                    timeout=30.0
+                )
+                
                 if check:
+                    print("✅ [SESSION] WebSocket connected successfully")
                     self.is_connected = True
                     return True
                 else:
-                    print(f"⚠️ [SESSION] WebSocket failed with current session: {reason}")
+                    print(f"⚠️ [SESSION] WebSocket failed: {reason}")
+                    
+                    # If on Render, can't retry with Playwright
                     if is_restricted:
+                        print("❌ [CRITICAL] Session expired. Please update session.json")
+                        print("💡 Run session generator locally and upload new session.json")
                         return False
+                    
+                    # Not restricted - try standard login
+                    print("🔄 [AUTH] Attempting standard login...")
+                    
+            except asyncio.TimeoutError:
+                print("⚠️ [SESSION] Connection timeout")
+                if is_restricted:
+                    print("❌ [CRITICAL] Session may be expired. Please update session.json")
+                    return False
+                    
             except Exception as e:
                 print(f"⚠️ [SESSION] Connection error: {e}")
                 if is_restricted:
+                    print("❌ [CRITICAL] Please update session.json")
                     return False
 
         # Fallback to standard login if NOT in restricted mode
-        print(f"🔄 [AUTH] Attempting standard login (Playwright/Requests)...")
-        try:
-            check, reason = await self.client.connect()
-            if check:
-                print(f"✅ Connected to Quotex as {self.email}")
-                self.is_connected = True
-                return True
-            else:
-                print(f"❌ Connection failed: {reason}")
+        if not is_restricted:
+            print(f"🔄 [AUTH] Attempting standard login (Playwright/Requests)...")
+            try:
+                check, reason = await self.client.connect()
+                if check:
+                    print(f"✅ Connected to Quotex as {self.email}")
+                    
+                    # Save new session for future use
+                    if SessionHandler:
+                        SessionHandler.save_session(self.client, self.session_file)
+                        print("💾 [SESSION] New session saved")
+                    
+                    self.is_connected = True
+                    return True
+                else:
+                    print(f"❌ Connection failed: {reason}")
+                    return False
+            except Exception as e:
+                print(f"❌ Connection error: {e}")
                 return False
-        except Exception as e:
-            print(f"❌ Connection error: {e}")
-            return False
-    
+        
+        return False
+
     async def get_balance(self) -> Optional[float]:
         """Get current account balance"""
         try:
