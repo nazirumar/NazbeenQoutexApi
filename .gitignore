@@ -41,8 +41,6 @@ ENV/
 *.log
 pyquotex.log
 
-# Session data
-session.json
 
 # OS
 .DS_Store
