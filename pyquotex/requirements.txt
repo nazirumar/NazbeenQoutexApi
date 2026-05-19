@@ -1,7 +1,7 @@
 beautifulsoup4==4.13.4
 certifi==2025.6.15
 charset-normalizer==3.4.2
-idna==3.10
+idna==3.15
 numpy==2.3.1
 pyfiglet==1.0.3
 requests==2.32.4
